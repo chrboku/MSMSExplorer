@@ -211,6 +211,82 @@ class MGFParser:
 
         return new_spectra
 
+    def parse_msp_file(self, file_path: str) -> List[Spectrum]:
+        """Parse an MSP file and return a list of Spectrum objects."""
+        self.spectra = []
+
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as file:
+            content = file.read()
+
+        # Blocks are separated by one or more blank lines
+        blocks = re.split(r"\n\s*\n", content)
+
+        i = 0
+        for block in blocks:
+            if not block.strip():
+                continue
+            i += 1
+            spectrum = self._parse_msp_block(block, i)
+            if spectrum:
+                self.spectra.append(spectrum)
+
+        return self.spectra
+
+    def parse_and_append_msp_file(
+        self, file_path: str, id_offset: int = 0
+    ) -> List[Spectrum]:
+        """Parse an MSP file and append spectra to existing list with ID offset."""
+        new_spectra = []
+
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as file:
+            content = file.read()
+
+        blocks = re.split(r"\n\s*\n", content)
+
+        i = 0
+        for block in blocks:
+            if not block.strip():
+                continue
+            i += 1
+            spectrum = self._parse_msp_block(block, i + id_offset)
+            if spectrum:
+                new_spectra.append(spectrum)
+                self.spectra.append(spectrum)
+
+        return new_spectra
+
+    def _parse_msp_block(self, block: str, spectrum_id: int) -> Optional[Spectrum]:
+        """Parse a single MSP spectrum block (metadata lines and peak lines)."""
+        lines = block.split("\n")
+        spectrum = Spectrum(spectrum_id)
+
+        mz_values = []
+        intensity_values = []
+
+        for line in lines:
+            line = line.strip()
+
+            if not line:
+                continue
+
+            if self._is_ion_line(line):
+                parts = line.split()
+                try:
+                    mz = float(parts[0])
+                    intensity = float(parts[1])
+                    mz_values.append(mz)
+                    intensity_values.append(intensity)
+                except ValueError:
+                    continue
+            elif ":" in line:
+                key, value = line.split(":", 1)
+                spectrum.add_metadata(key.strip(), value.strip())
+
+        if mz_values and intensity_values:
+            spectrum.set_ions(mz_values, intensity_values)
+
+        return spectrum if spectrum.metadata or len(mz_values) > 0 else None
+
     def parse_json_file(self, file_path: str) -> List[Spectrum]:
         """Parse a JSON file (a list of MSMS spectrum dictionaries) and return Spectrum objects."""
         self.spectra = []
@@ -592,6 +668,42 @@ class MGFParser:
                         f.write(f"{mz:.6f} {intensity:.6f}\n")
 
                 f.write("END IONS\n\n")
+
+    def export_to_msp(
+        self, file_path: str, spectrum_ids: Optional[List[Union[int, str]]] = None
+    ):
+        """
+        Export spectra to an MSP file.
+
+        Entries are separated by a blank line, with no "BEGIN IONS"/"END
+        IONS" markers. The "Num Peaks" key is regenerated from the actual
+        ion count on export.
+
+        Args:
+            file_path: Path to the output MSP file
+            spectrum_ids: Optional list of spectrum IDs to export. If None, exports all spectra.
+        """
+        if spectrum_ids is None:
+            spectra_to_export = self.spectra
+        else:
+            spectra_to_export = [
+                s for s in self.spectra if s.spectrum_id in spectrum_ids
+            ]
+
+        with open(file_path, "w", encoding="utf-8") as f:
+            for spectrum in spectra_to_export:
+                for key, value in spectrum.metadata.items():
+                    if key.strip().lower() == "num peaks":
+                        continue
+                    f.write(f"{key}: {value}\n")
+
+                f.write(f"Num Peaks: {len(spectrum.ions)}\n")
+
+                if spectrum.ions.size > 0:
+                    for mz, intensity in spectrum.ions:
+                        f.write(f"{mz:.6f} {intensity:.6f}\n")
+
+                f.write("\n")
 
     def export_to_json(
         self, file_path: str, spectrum_ids: Optional[List[Union[int, str]]] = None

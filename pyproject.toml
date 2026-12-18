@@ -1,6 +1,6 @@
 [project]
 name = "MSMSExplorer"
-version = "1.0.0"
+version = "1.1.0"
 description = "A GUI tool for exploring and editing MGF (Mascot Generic Format) and JSON MSMS files"
 readme = "README.md"
 requires-python = ">=3.13"

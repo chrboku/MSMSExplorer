@@ -2532,6 +2532,11 @@ class RegexEditorDialog:
 class SpectrumVisualization(ttk.Frame):
     """Component for visualizing spectra as stick charts."""
 
+    INTENSITY_TRANSFORMS = ("linear", "sqrt", "log2")
+    HOVER_PIXEL_TOLERANCE = (
+        20  # Max distance (px) between cursor and a fragment stick end
+    )
+
     def __init__(self, parent):
         super().__init__(parent)
         self.parser: Optional[MGFParser] = None
@@ -2549,35 +2554,113 @@ class SpectrumVisualization(ttk.Frame):
             value=15
         )  # Number of top fragments to show
         self.naming_scheme = "Numbered"  # Current spectrum naming scheme
+        self.intensity_transform = tk.StringVar(value="linear")
+        self._settings_dialog: Optional[tk.Toplevel] = None
+        self._settings_open_event_time: Optional[int] = None
+        self._right_press_pos: Optional[tuple] = None
+        # Pinned fragments persist until a different spectrum selection is shown
+        self._pinned_ions: List[Dict[str, Any]] = []
+        # Per-axes stick data for hover/click lookup: {ax: {...}}
+        self._hover_axis_data: Dict[Any, Dict[str, Any]] = {}
+        self._hover_annotation = None
 
         self._create_widgets()
 
     def _create_widgets(self):
         """Create the visualization widgets."""
-        # Header with controls
+        # Header (plot controls are available via right-click)
         header_frame = ttk.Frame(self)
         header_frame.pack(fill="x", padx=5, pady=5)
 
         ttk.Label(
             header_frame, text="Spectrum Visualization", font=("Arial", 12, "bold")
         ).pack(side="left")
+        # Shows the active pan/zoom mode, since the toolbar itself is hidden
+        self._nav_mode_label = ttk.Label(header_frame, foreground="grey")
+        self._nav_mode_label.pack(side="right")
 
-        # Controls frame
-        controls_frame = ttk.Frame(header_frame)
-        controls_frame.pack(side="right")
+        # Matplotlib figure
+        self.figure = Figure(figsize=(8, 6), dpi=100)
+        self.canvas = FigureCanvasTkAgg(self.figure, self)
+        self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=5, pady=(5, 0))
+        self.canvas.get_tk_widget().bind("<ButtonPress-3>", self._on_right_press)
+        self.canvas.get_tk_widget().bind("<ButtonRelease-3>", self._on_right_release)
+        # Clicks anywhere in the main window close the settings popup
+        self.winfo_toplevel().bind("<Button>", self._on_outside_click, add="+")
+        self.canvas.mpl_connect("motion_notify_event", self._on_canvas_motion)
+        self.canvas.mpl_connect("button_press_event", self._on_canvas_press)
 
-        # Combined plot checkbox
+        # The navigation toolbar is never packed: it only provides the zoom/pan
+        # machinery, which is driven from the right-click popup
+        self.toolbar = NavigationToolbar2Tk(self.canvas, self, pack_toolbar=False)
+        self.toolbar.update()
+
+    def _on_right_press(self, event):
+        """Remember where the right button was pressed."""
+        self._right_press_pos = (event.x_root, event.y_root)
+
+    def _on_right_release(self, event):
+        """Open the settings popup on a right-click without dragging.
+
+        Right-dragging is left to matplotlib (it zooms while pan mode is active).
+        """
+        start = self._right_press_pos
+        self._right_press_pos = None
+        if start is None:
+            return
+        if abs(event.x_root - start[0]) + abs(event.y_root - start[1]) > 4:
+            return
+        self._open_settings_dialog(event)
+
+    def _open_settings_dialog(self, event=None):
+        """Open the right-click popup with intensity transform and plot controls.
+
+        The popup is borderless, appears at the cursor, and closes when the user
+        clicks anywhere outside it, focus moves to another window, or Escape is pressed.
+        """
+        self._close_settings_dialog()
+
+        popup = tk.Toplevel(self)
+        popup.overrideredirect(True)  # Borderless popup instead of a dedicated window
+        popup.transient(self.winfo_toplevel())
+        if event is not None:
+            popup.geometry(f"+{event.x_root + 2}+{event.y_root + 2}")
+            self._settings_open_event_time = event.time
+        self._settings_dialog = popup
+
+        popup.bind("<Escape>", lambda e: self._close_settings_dialog())
+        popup.bind("<FocusOut>", self._on_settings_focus_out)
+
+        frame = ttk.Frame(popup, padding=10, relief="solid", borderwidth=1)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(frame, text="Intensity transform:").grid(
+            row=0, column=0, sticky="w", pady=2
+        )
+        transform_combo = ttk.Combobox(
+            frame,
+            state="readonly",
+            values=self.INTENSITY_TRANSFORMS,
+            textvariable=self.intensity_transform,
+            width=10,
+        )
+        transform_combo.grid(row=0, column=1, sticky="w", pady=2)
+        transform_combo.bind(
+            "<<ComboboxSelected>>", self._on_intensity_transform_change
+        )
+
         ttk.Checkbutton(
-            controls_frame,
+            frame,
             text="Show Combined Plot",
             variable=self.show_combined_plot,
             command=self._plot_spectra,
-        ).pack(side="left", padx=(0, 10))
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=2)
 
-        # PPM tolerance for fragment matching in combined plot
-        ttk.Label(controls_frame, text="PPM tolerance:").pack(side="left", padx=(0, 2))
+        ttk.Label(frame, text="PPM tolerance:").grid(
+            row=2, column=0, sticky="w", pady=2
+        )
         ppm_spinbox = ttk.Spinbox(
-            controls_frame,
+            frame,
             from_=1.0,
             to=100.0,
             increment=1.0,
@@ -2585,13 +2668,14 @@ class SpectrumVisualization(ttk.Frame):
             textvariable=self.ppm_tolerance,
             command=self._on_ppm_change,
         )
-        ppm_spinbox.pack(side="left", padx=(0, 10))
+        ppm_spinbox.grid(row=2, column=1, sticky="w", pady=2)
         ppm_spinbox.bind("<KeyRelease>", self._on_ppm_change)
 
-        # Top fragments count for combined plot
-        ttk.Label(controls_frame, text="Top fragments:").pack(side="left", padx=(0, 2))
+        ttk.Label(frame, text="Top fragments:").grid(
+            row=3, column=0, sticky="w", pady=2
+        )
         fragments_spinbox = ttk.Spinbox(
-            controls_frame,
+            frame,
             from_=5,
             to=50,
             increment=1,
@@ -2599,24 +2683,277 @@ class SpectrumVisualization(ttk.Frame):
             textvariable=self.top_fragments_count,
             command=self._on_fragments_count_change,
         )
-        fragments_spinbox.pack(side="left", padx=(0, 10))
+        fragments_spinbox.grid(row=3, column=1, sticky="w", pady=2)
         fragments_spinbox.bind("<KeyRelease>", self._on_fragments_count_change)
 
-        # Popup button
-        ttk.Button(
-            controls_frame, text="Create Popup", command=self._create_popup_window
-        ).pack(side="left")
+        def create_popup_window():
+            self._close_settings_dialog()
+            self._create_popup_window()
 
-        # Matplotlib figure
-        self.figure = Figure(figsize=(8, 6), dpi=100)
-        self.canvas = FigureCanvasTkAgg(self.figure, self)
-        self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=5, pady=(5, 0))
+        ttk.Button(frame, text="Create Popup", command=create_popup_window).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(10, 0)
+        )
 
-        # Add navigation toolbar for zoom/pan functionality
-        toolbar_frame = ttk.Frame(self)
-        toolbar_frame.pack(fill="x", padx=5, pady=(0, 5))
-        self.toolbar = NavigationToolbar2Tk(self.canvas, toolbar_frame)
-        self.toolbar.update()
+        ttk.Separator(frame, orient="horizontal").grid(
+            row=5, column=0, columnspan=2, sticky="ew", pady=(10, 5)
+        )
+        ttk.Label(frame, text="Plot navigation:").grid(
+            row=6, column=0, columnspan=2, sticky="w"
+        )
+        self._create_navigation_controls(frame).grid(
+            row=7, column=0, columnspan=2, sticky="w", pady=(2, 0)
+        )
+
+        popup.update_idletasks()
+        popup.lift()
+        popup.focus_force()
+
+    def _create_navigation_controls(self, parent) -> ttk.Frame:
+        """Create buttons that drive the hidden matplotlib navigation toolbar.
+
+        Args:
+            parent: Widget in which the controls are created.
+
+        Returns:
+            Frame containing the navigation buttons.
+        """
+        nav_frame = ttk.Frame(parent)
+        mode = self.toolbar.mode.name  # "NONE", "PAN" or "ZOOM"
+
+        def run(action, close_popup=False):
+            if close_popup:
+                self._close_settings_dialog()
+            action()
+            self._update_nav_mode_label()
+
+        for text, action in (
+            ("Home", self.toolbar.home),
+            ("Back", self.toolbar.back),
+            ("Forward", self.toolbar.forward),
+        ):
+            ttk.Button(
+                nav_frame, text=text, width=8, command=lambda a=action: run(a)
+            ).pack(side="left", padx=1)
+
+        # Pan/zoom are toggles; close the popup so the user can drag on the plot
+        nav_frame.mode_vars = []  # Keep Tk variables alive while the popup exists
+        for text, action, mode_name in (
+            ("Pan", self.toolbar.pan, "PAN"),
+            ("Zoom", self.toolbar.zoom, "ZOOM"),
+        ):
+            var = tk.BooleanVar(nav_frame, value=mode == mode_name)
+            nav_frame.mode_vars.append(var)
+            ttk.Checkbutton(
+                nav_frame,
+                text=text,
+                style="Toolbutton",
+                variable=var,
+                command=lambda a=action: run(a, close_popup=True),
+            ).pack(side="left", padx=1)
+
+        for text, action in (
+            ("Subplots", self.toolbar.configure_subplots),
+            ("Save", self.toolbar.save_figure),
+        ):
+            ttk.Button(
+                nav_frame,
+                text=text,
+                width=8,
+                command=lambda a=action: run(a, close_popup=True),
+            ).pack(side="left", padx=1)
+
+        return nav_frame
+
+    def _update_nav_mode_label(self):
+        """Show the active pan/zoom mode in the header."""
+        labels = {"PAN": "Pan mode active", "ZOOM": "Zoom mode active"}
+        text = labels.get(self.toolbar.mode.name, "")
+        if text:
+            text += " (right-click > Plot navigation to turn off)"
+        self._nav_mode_label.config(text=text)
+
+    def _close_settings_dialog(self):
+        """Close the settings popup if it is open."""
+        popup = self._settings_dialog
+        self._settings_dialog = None
+        if popup is not None and popup.winfo_exists():
+            popup.destroy()
+
+    def _is_inside_settings_dialog(self, widget_path: str) -> bool:
+        """Return True if the Tk widget path belongs to the settings popup.
+
+        Includes the Combobox drop-down list, which Tk creates as a child of the combobox.
+        """
+        popup = self._settings_dialog
+        if popup is None or not widget_path:
+            return False
+        popup_path = str(popup)
+        return widget_path == popup_path or widget_path.startswith(popup_path + ".")
+
+    def _on_outside_click(self, event):
+        """Close the settings popup when the user clicks elsewhere in the main window."""
+        if self._settings_dialog is None:
+            return
+        if event.time == self._settings_open_event_time:
+            return  # The right-click that opened the popup
+        if not self._is_inside_settings_dialog(str(event.widget)):
+            self._close_settings_dialog()
+
+    def _on_settings_focus_out(self, event=None):
+        """Close the settings popup when focus leaves it (e.g. another window/app)."""
+
+        def check_focus():
+            if self._settings_dialog is None:
+                return
+            # Query Tk directly: focus_get() fails for the internal Combobox drop-down
+            focused = str(self.tk.call("focus"))
+            if not self._is_inside_settings_dialog(focused):
+                self._close_settings_dialog()
+
+        # Defer so focus has settled (e.g. when moving between widgets in the popup)
+        self.after(50, check_focus)
+
+    def _on_intensity_transform_change(self, event=None):
+        """Replot the spectra using the newly selected intensity transform."""
+        self._plot_spectra()
+
+    def _transform_intensities(self, intensities: np.ndarray) -> np.ndarray:
+        """Apply the selected intensity transform to raw intensity values.
+
+        Args:
+            intensities: Raw intensity values.
+
+        Returns:
+            Transformed values. "log2" uses log2(1 + I) so zero intensities stay at the baseline.
+        """
+        mode = self.intensity_transform.get()
+        if mode == "sqrt":
+            return np.sqrt(np.clip(intensities, 0, None))
+        if mode == "log2":
+            return np.log2(1.0 + np.clip(intensities, 0, None))
+        return intensities
+
+    def _find_ion_at_event(self, event):
+        """Find the fragment stick closest to the cursor.
+
+        Args:
+            event: Matplotlib mouse event.
+
+        Returns:
+            Dict with keys ax, spectrum_id, mz, intensity, y, or None if no stick is near the cursor.
+        """
+        ax = event.inaxes
+        data = self._hover_axis_data.get(ax) if ax is not None else None
+        if data is None or data["mz"].size == 0 or event.x is None:
+            return None
+
+        mz_values = data["mz"]
+        # Measure in display pixels to the top end of each stick (m/z, transformed intensity)
+        ends_display = ax.transData.transform(
+            np.column_stack([mz_values, data["plotted"]])
+        )
+        distances = np.hypot(ends_display[:, 0] - event.x, ends_display[:, 1] - event.y)
+        idx = int(np.argmin(distances))
+        if distances[idx] > self.HOVER_PIXEL_TOLERANCE:
+            return None
+
+        return {
+            "ax": ax,
+            "spectrum_id": data["spectrum_id"],
+            "mz": float(mz_values[idx]),
+            "intensity": float(data["intensity"][idx]),
+            "y": float(data["plotted"][idx]),
+        }
+
+    def _is_pinned(self, spectrum_id, mz: float) -> bool:
+        """Return True if the fragment at the given m/z is pinned for the spectrum."""
+        return any(
+            pin["spectrum_id"] == spectrum_id and pin["mz"] == mz
+            for pin in self._pinned_ions
+        )
+
+    def _create_annotation(self, ax, mz: float, y: float, text: str, pinned=False):
+        """Create an m/z annotation attached to a fragment stick."""
+        return ax.annotate(
+            text,
+            xy=(mz, y),
+            xytext=(12, 12),
+            textcoords="offset points",
+            fontsize=8,
+            bbox=dict(
+                boxstyle="round",
+                fc="lightyellow" if pinned else "white",
+                alpha=0.9,
+            ),
+            arrowprops=dict(arrowstyle="->"),
+            zorder=10,
+        )
+
+    def _remove_hover_annotation(self):
+        """Remove the transient hover annotation, if any."""
+        if self._hover_annotation is not None:
+            self._hover_annotation.remove()
+            self._hover_annotation = None
+            self.canvas.draw_idle()
+
+    def _hide_hover_annotation(self):
+        """Hide the transient hover annotation, if visible."""
+        if self._hover_annotation is not None and self._hover_annotation.get_visible():
+            self._hover_annotation.set_visible(False)
+            self.canvas.draw_idle()
+
+    def _on_canvas_motion(self, event):
+        """Show the m/z value of the fragment under the cursor."""
+        if self.toolbar.mode:  # Zoom/pan active
+            return
+
+        hit = self._find_ion_at_event(event)
+        if hit is None or self._is_pinned(hit["spectrum_id"], hit["mz"]):
+            self._hide_hover_annotation()
+            return
+
+        text = f"m/z: {hit['mz']:.4f}"
+        if (
+            self._hover_annotation is None
+            or self._hover_annotation.axes is not hit["ax"]
+        ):
+            self._remove_hover_annotation()
+            self._hover_annotation = self._create_annotation(
+                hit["ax"], hit["mz"], hit["y"], text
+            )
+
+        self._hover_annotation.xy = (hit["mz"], hit["y"])
+        self._hover_annotation.set_text(text)
+        self._hover_annotation.set_visible(True)
+        self.canvas.draw_idle()
+
+    def _on_canvas_press(self, event):
+        """Pin the m/z annotation of the fragment under the cursor on left click."""
+        if event.button != 1 or self.toolbar.mode:
+            return
+        if self._settings_dialog is not None:
+            return  # This click only dismisses the settings popup
+
+        hit = self._find_ion_at_event(event)
+        if hit is None or self._is_pinned(hit["spectrum_id"], hit["mz"]):
+            return
+
+        self._pinned_ions.append(
+            {
+                "spectrum_id": hit["spectrum_id"],
+                "mz": hit["mz"],
+                "intensity": hit["intensity"],
+            }
+        )
+        self._hide_hover_annotation()
+        self._create_annotation(
+            hit["ax"],
+            hit["mz"],
+            hit["y"],
+            f"m/z: {hit['mz']:.4f}",
+            pinned=True,
+        )
+        self.canvas.draw_idle()
 
     def set_naming_scheme(self, naming_scheme: str):
         """Set the spectrum naming scheme."""
@@ -2627,6 +2964,10 @@ class SpectrumVisualization(ttk.Frame):
 
     def load_data(self, parser: MGFParser, selected_spectrum_ids: List[int]):
         """Load and visualize selected spectra."""
+        if parser is not self.parser or set(selected_spectrum_ids) != set(
+            self.selected_spectrum_ids
+        ):
+            self._pinned_ions = []  # A different spectrum is shown: drop pins
         self.parser = parser
         self.selected_spectrum_ids = selected_spectrum_ids
         self.highlighted_ions = {}  # Clear highlighted ions when loading new data
@@ -2641,6 +2982,8 @@ class SpectrumVisualization(ttk.Frame):
         """Plot the selected spectra."""
         self.figure.clear()
         self.axes = []  # Reset axes list
+        self._hover_axis_data = {}  # Figure was cleared, so artists are gone
+        self._hover_annotation = None
 
         if not self.parser or not self.selected_spectrum_ids:
             ax = self.figure.add_subplot(111)
@@ -2986,11 +3329,21 @@ class SpectrumVisualization(ttk.Frame):
         # Get highlighted ions for this spectrum
         highlighted_indices = self.highlighted_ions.get(spectrum.spectrum_id, [])
 
+        plotted_values = self._transform_intensities(intensity_values)
+
         # Create stick plot with different colors for highlighted vs normal ions
-        for i, (mz, intensity) in enumerate(zip(mz_values, intensity_values)):
+        for i, (mz, plotted) in enumerate(zip(mz_values, plotted_values)):
             color = "green" if i in highlighted_indices else "blue"
             linewidth = 2.0 if i in highlighted_indices else 1.5
-            ax.vlines(mz, 0, intensity, colors=color, linewidth=linewidth)
+            ax.vlines(mz, 0, plotted, colors=color, linewidth=linewidth)
+
+        # Store stick data so the hover/pin handlers can locate fragments
+        self._hover_axis_data[ax] = {
+            "spectrum_id": spectrum.spectrum_id,
+            "mz": np.asarray(mz_values, dtype=float),
+            "intensity": np.asarray(intensity_values, dtype=float),
+            "plotted": np.asarray(plotted_values, dtype=float),
+        }
 
         # Add precursor mass line if available
         precursor_mass = self._get_precursor_mass_from_spectrum(spectrum)
@@ -3004,7 +3357,7 @@ class SpectrumVisualization(ttk.Frame):
                 x_max = mz_values.max() * 1.05
 
             if x_min <= precursor_mass <= x_max:
-                y_max = intensity_values.max() if len(intensity_values) > 0 else 1
+                y_max = plotted_values.max() if len(plotted_values) > 0 else 1
                 ax.axvline(
                     precursor_mass,
                     color="grey",
@@ -3032,11 +3385,10 @@ class SpectrumVisualization(ttk.Frame):
             ax.set_xticklabels([])
             ax.tick_params(axis="x", which="both", bottom=False)
 
-        ax.set_ylabel("Intensity")
-
         # Remove title - spectrum ID will be shown in y-axis label instead
         spectrum_label = f"S {spectrum.spectrum_id}"
-        ax.set_ylabel(f"{spectrum_label}\nIntensity", fontsize=9)
+        transform_name = self.intensity_transform.get()
+        ax.set_ylabel(f"{spectrum_label}\nIntensity ({transform_name})", fontsize=9)
 
         ax.grid(True, alpha=0.3)
 
@@ -3047,8 +3399,21 @@ class SpectrumVisualization(ttk.Frame):
             ax.set_xlim(mz_values.min() * 0.95, mz_values.max() * 1.05)
 
         # Set y limits
-        if len(intensity_values) > 0:
-            ax.set_ylim(0, intensity_values.max() * 1.1)
+        if len(plotted_values) > 0:
+            ax.set_ylim(0, plotted_values.max() * 1.1)
+
+        # Redraw pinned annotations belonging to this spectrum
+        for pin in self._pinned_ions:
+            if pin["spectrum_id"] != spectrum.spectrum_id:
+                continue
+            idx = int(np.argmin(np.abs(mz_values - pin["mz"])))
+            self._create_annotation(
+                ax,
+                float(mz_values[idx]),
+                float(plotted_values[idx]),
+                f"m/z: {pin['mz']:.4f}",
+                pinned=True,
+            )
 
     def _get_precursor_mass_from_spectrum(self, spectrum):
         """Extract precursor mass from spectrum metadata."""
@@ -3090,6 +3455,7 @@ class SpectrumVisualization(ttk.Frame):
 
     def clear_plot(self):
         """Clear the spectrum plot and reset data."""
+        self._pinned_ions = []
         fig = self.canvas.figure
         fig.clear()
         ax = fig.add_subplot(111)
@@ -4026,6 +4392,64 @@ class CosineSimilarityVisualization(ttk.Frame):
         self.stats_text.delete(1.0, tk.END)
         self.similarity_matrix = None
         self.selected_spectra = []
+
+
+class ExportFormatDialog:
+    """Dialog for choosing the export file format (MGF, JSON, or MSP)."""
+
+    def __init__(self, parent):
+        self.parent = parent
+        self.result = None
+
+        self.dialog = tk.Toplevel(parent)
+        self.dialog.title("Export Format")
+        self.dialog.resizable(False, False)
+        self.dialog.transient(parent)
+        self.dialog.grab_set()
+
+        self.dialog.geometry(
+            "+%d+%d" % (parent.winfo_rootx() + 100, parent.winfo_rooty() + 100)
+        )
+
+        self._create_widgets()
+        self.dialog.wait_window()
+
+    def _create_widgets(self):
+        """Create dialog widgets."""
+        main_frame = ttk.Frame(self.dialog, padding=15)
+        main_frame.pack(fill="both", expand=True)
+
+        ttk.Label(main_frame, text="Choose the export file format:").pack(
+            anchor="w", pady=(0, 10)
+        )
+
+        self.format_var = tk.StringVar(value="mgf")
+        for label, value in (
+            ("MGF (Mascot Generic Format)", "mgf"),
+            ("JSON", "json"),
+            ("MSP", "msp"),
+        ):
+            ttk.Radiobutton(
+                main_frame, text=label, variable=self.format_var, value=value
+            ).pack(anchor="w")
+
+        button_frame = ttk.Frame(main_frame)
+        button_frame.pack(fill="x", pady=(15, 0))
+
+        ttk.Button(button_frame, text="Export", command=self._on_export).pack(
+            side="right", padx=(5, 0)
+        )
+        ttk.Button(button_frame, text="Cancel", command=self._on_cancel).pack(
+            side="right"
+        )
+
+    def _on_export(self):
+        self.result = self.format_var.get()
+        self.dialog.destroy()
+
+    def _on_cancel(self):
+        self.result = None
+        self.dialog.destroy()
 
 
 class FileLoadingDialog:

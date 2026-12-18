@@ -20,6 +20,7 @@ from .gui_components import (
     IonDataTable,
     CosineSimilarityVisualization,
     FileLoadingDialog,
+    ExportFormatDialog,
     SmartsFilterDialog,
     IntensityFilterDialog,
     FragmentAnnotationDialog,
@@ -29,6 +30,8 @@ from .gui_components import (
     FragmentDistributionDialog,
 )
 from .options_dialog import OptionsDialog
+from .sirius_gui import SCOPE_SELECTED, SiriusDialog, run_sirius_workflow
+from .sirius_compare import show_sirius_comparison
 from .molecular_formula import (
     FragmentAnnotator,
 )
@@ -91,7 +94,7 @@ class MSMSExplorerApp:
         file_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="File", menu=file_menu)
         file_menu.add_command(
-            label="Load MGF/JSON File(s)...",
+            label="Load MGF/MSP/JSON File(s)...",
             command=self.open_files,
             accelerator="Ctrl+O",
         )
@@ -211,6 +214,18 @@ class MSMSExplorerApp:
         fragment_menu.add_separator()
         fragment_menu.add_command(
             label="Clear all annotations", command=self._clear_all_annotations
+        )
+
+        # SIRIUS menu
+        sirius_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="SIRIUS", menu=sirius_menu)
+        sirius_menu.add_command(
+            label="Annotate spectra with SIRIUS...",
+            command=self._run_sirius_annotation,
+        )
+        sirius_menu.add_command(
+            label="Compare SIRIUS results with reported data...",
+            command=self._compare_sirius_results,
         )
 
         # View menu
@@ -341,10 +356,10 @@ class MSMSExplorerApp:
         """Process a file that was dropped onto the window."""
         try:
             # Check if it's a supported spectra file
-            if not file_path.lower().endswith((".mgf", ".json")):
+            if not file_path.lower().endswith((".mgf", ".msp", ".json")):
                 messagebox.showwarning(
                     "Invalid File Type",
-                    "Please drop an MGF (.mgf) or JSON (.json) file.",
+                    "Please drop an MGF (.mgf), MSP (.msp), or JSON (.json) file.",
                 )
                 return
 
@@ -388,11 +403,14 @@ class MSMSExplorerApp:
             # Check if we have existing data to append to
             is_first_file = len(self.parser.spectra) == 0
             is_json = file_path.lower().endswith(".json")
+            is_msp = file_path.lower().endswith(".msp")
 
             if is_first_file:
-                # First file - use parse_file/parse_json_file which clears existing data
+                # First file - use parse_file/parse_json_file/parse_msp_file which clears existing data
                 if is_json:
                     spectra = self.parser.parse_json_file(file_path)
+                elif is_msp:
+                    spectra = self.parser.parse_msp_file(file_path)
                 else:
                     spectra = self.parser.parse_file(file_path)
             else:
@@ -401,6 +419,10 @@ class MSMSExplorerApp:
                 id_offset = self._calculate_id_offset()
                 if is_json:
                     spectra = self.parser.parse_and_append_json_file(
+                        file_path, id_offset
+                    )
+                elif is_msp:
+                    spectra = self.parser.parse_and_append_msp_file(
                         file_path, id_offset
                     )
                 else:
@@ -574,12 +596,13 @@ class MSMSExplorerApp:
         pass
 
     def open_files(self):
-        """Open and parse one or more MGF or JSON files."""
+        """Open and parse one or more MGF, MSP, or JSON files."""
         file_paths = filedialog.askopenfilenames(
-            title="Load MGF/JSON File(s)",
+            title="Load MGF/MSP/JSON File(s)",
             filetypes=[
-                ("MGF and JSON files", "*.mgf *.json"),
+                ("MGF, MSP and JSON files", "*.mgf *.msp *.json"),
                 ("MGF files", "*.mgf"),
+                ("MSP files", "*.msp"),
                 ("JSON files", "*.json"),
                 ("All files", "*.*"),
             ],
@@ -1562,17 +1585,30 @@ class MSMSExplorerApp:
         average_spectrum.add_metadata("AVERAGED_FROM_IDS", ",".join(spectrum_ids))
 
     def _prompt_export_format(self):
-        """Ask the user whether to export as MGF or JSON. Returns 'mgf', 'json', or None if cancelled."""
-        choice = messagebox.askyesnocancel(
-            "Export Format",
-            "Choose the export file format.\n\n"
-            "Yes = MGF format\n"
-            "No = JSON format\n"
-            "Cancel = abort export",
-        )
-        if choice is None:
-            return None
-        return "mgf" if choice else "json"
+        """Ask the user whether to export as MGF, JSON, or MSP. Returns 'mgf', 'json', 'msp', or None if cancelled."""
+        dialog = ExportFormatDialog(self.root)
+        return dialog.result
+
+    def _export_spectra(self, file_path, export_format, spectrum_ids=None):
+        """Export spectra to file_path using the given format ('mgf', 'json', or 'msp')."""
+        if export_format == "json":
+            self.parser.export_to_json(file_path, spectrum_ids)
+        elif export_format == "msp":
+            self.parser.export_to_msp(file_path, spectrum_ids)
+        else:
+            self.parser.export_to_mgf(file_path, spectrum_ids)
+
+    def _get_export_extension(self, export_format):
+        """Return the default file extension for the given export format."""
+        return {"json": ".json", "msp": ".msp"}.get(export_format, ".mgf")
+
+    def _get_export_filetypes(self, export_format):
+        """Return the filedialog filetypes list for the given export format."""
+        if export_format == "json":
+            return [("JSON files", "*.json"), ("All files", "*.*")]
+        if export_format == "msp":
+            return [("MSP files", "*.msp"), ("All files", "*.*")]
+        return [("MGF files", "*.mgf"), ("All files", "*.*")]
 
     def export_grouped_spectra(self):
         """Export spectra into separate MGF or JSON files for each active group."""
@@ -1597,20 +1633,12 @@ class MSMSExplorerApp:
         export_format = self._prompt_export_format()
         if export_format is None:
             return
-        export_as_json = export_format == "json"
 
-        if export_as_json:
-            file_path = filedialog.asksaveasfilename(
-                title="Export Grouped Spectra",
-                defaultextension=".json",
-                filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
-            )
-        else:
-            file_path = filedialog.asksaveasfilename(
-                title="Export Grouped Spectra",
-                defaultextension=".mgf",
-                filetypes=[("MGF files", "*.mgf"), ("All files", "*.*")],
-            )
+        file_path = filedialog.asksaveasfilename(
+            title="Export Grouped Spectra",
+            defaultextension=self._get_export_extension(export_format),
+            filetypes=self._get_export_filetypes(export_format),
+        )
 
         if not file_path:
             return
@@ -1624,7 +1652,7 @@ class MSMSExplorerApp:
         if not name_root:
             name_root = "grouped_export"
         if not ext:
-            ext = ".json" if export_as_json else ".mgf"
+            ext = self._get_export_extension(export_format)
 
         groups = []
 
@@ -1695,10 +1723,7 @@ class MSMSExplorerApp:
 
                 output_path = os.path.join(base_dir, output_name)
                 spectrum_ids = [s.spectrum_id for s in spectra]
-                if export_as_json:
-                    self.parser.export_to_json(output_path, spectrum_ids)
-                else:
-                    self.parser.export_to_mgf(output_path, spectrum_ids)
+                self._export_spectra(output_path, export_format, spectrum_ids)
 
                 total_files += 1
                 total_spectra += len(spectra)
@@ -1727,7 +1752,7 @@ class MSMSExplorerApp:
             self.status_var.set("Export failed")
 
     def export_all_spectra(self):
-        """Export all spectra to a new MGF or JSON file."""
+        """Export all spectra to a new MGF, JSON, or MSP file."""
         if not self.parser.spectra:
             messagebox.showwarning("Warning", "No spectra loaded to export.")
             return
@@ -1736,18 +1761,11 @@ class MSMSExplorerApp:
         if export_format is None:
             return
 
-        if export_format == "json":
-            file_path = filedialog.asksaveasfilename(
-                title="Export All Spectra",
-                defaultextension=".json",
-                filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
-            )
-        else:
-            file_path = filedialog.asksaveasfilename(
-                title="Export All Spectra",
-                defaultextension=".mgf",
-                filetypes=[("MGF files", "*.mgf"), ("All files", "*.*")],
-            )
+        file_path = filedialog.asksaveasfilename(
+            title="Export All Spectra",
+            defaultextension=self._get_export_extension(export_format),
+            filetypes=self._get_export_filetypes(export_format),
+        )
 
         if not file_path:
             return
@@ -1757,10 +1775,7 @@ class MSMSExplorerApp:
             self.root.update()
 
             # Export all spectra
-            if export_format == "json":
-                self.parser.export_to_json(file_path)
-            else:
-                self.parser.export_to_mgf(file_path)
+            self._export_spectra(file_path, export_format)
 
             # Update status
             self.status_var.set(
@@ -1777,7 +1792,7 @@ class MSMSExplorerApp:
             self.status_var.set("Export failed")
 
     def export_filtered_spectra(self):
-        """Export only spectra matching the current filter to a new MGF or JSON file."""
+        """Export only spectra matching the current filter to a new MGF, JSON, or MSP file."""
         if not self.parser.spectra:
             messagebox.showwarning("Warning", "No spectra loaded to export.")
             return
@@ -1800,18 +1815,11 @@ class MSMSExplorerApp:
         if export_format is None:
             return
 
-        if export_format == "json":
-            file_path = filedialog.asksaveasfilename(
-                title="Export Filtered Spectra",
-                defaultextension=".json",
-                filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
-            )
-        else:
-            file_path = filedialog.asksaveasfilename(
-                title="Export Filtered Spectra",
-                defaultextension=".mgf",
-                filetypes=[("MGF files", "*.mgf"), ("All files", "*.*")],
-            )
+        file_path = filedialog.asksaveasfilename(
+            title="Export Filtered Spectra",
+            defaultextension=self._get_export_extension(export_format),
+            filetypes=self._get_export_filetypes(export_format),
+        )
 
         if not file_path:
             return
@@ -1821,10 +1829,7 @@ class MSMSExplorerApp:
             self.root.update()
 
             # Export filtered spectra
-            if export_format == "json":
-                self.parser.export_to_json(file_path, filtered_spectrum_ids)
-            else:
-                self.parser.export_to_mgf(file_path, filtered_spectrum_ids)
+            self._export_spectra(file_path, export_format, filtered_spectrum_ids)
 
             # Update status
             self.status_var.set(
@@ -2111,6 +2116,72 @@ class MSMSExplorerApp:
                 "Annotation Error", f"Failed to generate subformulas:\n{str(e)}"
             )
             self.status_var.set("Subformula generation failed")
+
+    def _run_sirius_annotation(self):
+        """Annotate spectra with SIRIUS (formulas, fragments, CANOPUS, CSI:FingerID)."""
+        if not self.parser.spectra:
+            messagebox.showwarning(
+                "No Data", "Please load MGF data before running SIRIUS."
+            )
+            return
+
+        selected_ids = self.spectrum_tree.get_selected_spectrum_ids()
+        selected_spectra = self.parser.get_spectra_by_ids(selected_ids)
+        choice = SiriusDialog(
+            self.root, len(selected_spectra), len(self.parser.spectra)
+        ).show()
+        if choice is None:
+            return
+        settings, scope = choice
+        spectra = (
+            selected_spectra if scope == SCOPE_SELECTED else list(self.parser.spectra)
+        )
+
+        self.status_var.set(f"Running SIRIUS on {len(spectra)} spectra...")
+        summary = run_sirius_workflow(self.root, spectra, settings)
+        if summary is None:
+            self.status_var.set("SIRIUS annotation stopped")
+            return
+
+        # Refresh all views: new metadata fields and fragment annotations
+        self._on_metadata_changed()
+        self.status_var.set(
+            f"SIRIUS annotated {summary.annotated} of {summary.submitted} spectra"
+        )
+
+        lines = [
+            f"Annotated {summary.annotated} of {len(spectra)} spectra.",
+            f"Fragment annotations: {summary.fragment_annotations}",
+        ]
+        if summary.skipped_no_precursor:
+            lines.append(
+                f"Skipped (no precursor m/z in metadata): {summary.skipped_no_precursor}"
+            )
+        if summary.skipped_no_ions:
+            lines.append(f"Skipped (no ions): {summary.skipped_no_ions}")
+        if summary.polarity_assumed:
+            lines.append(
+                f"Ion mode not found in metadata for {summary.polarity_assumed} "
+                "spectra (default ion mode used)."
+            )
+        if summary.annotated < summary.submitted:
+            lines.append(
+                f"{summary.submitted - summary.annotated} spectra received no SIRIUS result."
+            )
+            if summary.log_hint:
+                lines.append(f"\nSIRIUS log:\n{summary.log_hint}")
+        messagebox.showinfo("SIRIUS annotation", "\n".join(lines))
+
+    def _compare_sirius_results(self):
+        """Compare SIRIUS results with the formulas and SMILES reported in the spectra."""
+        if not self.parser.spectra:
+            messagebox.showwarning(
+                "No Data", "Please load MGF data before comparing SIRIUS results."
+            )
+            return
+        show_sirius_comparison(
+            self.root, self.parser.spectra, self.parser.get_all_metadata_keys()
+        )
 
     def _clear_all_annotations(self):
         """Clear all fragment annotations from all spectra."""

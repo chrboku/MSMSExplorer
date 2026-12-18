@@ -83,12 +83,21 @@ uv run msmsexplorer
 #### Bottom-Right Panel - Spectrum Visualization
 - Stick chart visualization of selected spectra
 - Automatic scaling and multiple spectrum support
+- **Fragment m/z labels**: Hover over a fragment to show its m/z value; left-click to pin the label until a different spectrum selection is shown
+- **Settings popup (right-click)**: Opens a small popup at the cursor (closes when clicking anywhere outside it or pressing Escape) with the plot navigation controls (Home, Back, Forward, Pan, Zoom, Subplots, Save; the active pan/zoom mode is shown in the header), the intensity transform (`linear`, `sqrt`, or `log2`, default `linear`), Show Combined Plot, PPM tolerance (default: 20 PPM), Top N fragments (default: 15), and Create Popup
 - **Combined Plot Mode**: 
-  - Fragment matching with configurable PPM tolerance (default: 20 PPM)
-  - Top N fragments selection (default: 15)
+  - Fragment matching with configurable PPM tolerance
   - Natural sorting of spectrum names on x-axis
   - Color-coded fragment lines connecting spectra
-- **Popup Windows**: Create separate analysis windows with full functionality
+- **Popup Windows**: Create separate analysis windows with full functionality (via the settings popup)
+
+### SIRIUS Annotation
+The **SIRIUS** menu runs SIRIUS 6.5.4 on the selected or all spectra (*Annotate spectra with SIRIUS...*):
+- Sum formulas of precursor and MS/MS, fragment annotation with sum formulas, CANOPUS compound classes and CSI:FingerID structures
+- SIRIUS is downloaded on first use into `~/.msmsexplorer/sirius`; CANOPUS and CSI:FingerID require a SIRIUS account (login is stored by SIRIUS)
+- Precursor m/z, ion mode and adduct are read from the metadata (`PEPMASS`/`PRECURSOR_MZ`, `CHARGE`/`IONMODE`, `ADDUCT`/`PRECURSOR_TYPE`)
+- Results are written to the metadata fields `SIRIUS_FORMULA`, `SIRIUS_ADDUCT` and the JSON fields `SIRIUS_FORMULA_TOP1/TOP15`, `SIRIUS_STRUCTURE_TOP1/TOP15`, `SIRIUS_CANOPUS_TOP1/TOP15`
+- *Compare SIRIUS results with reported data...* compares, for all spectra with SIRIUS results, the reported sum formula and SMILES (fields selectable) with SIRIUS: rank 1 formula match, formula predicted at any rank, structure top-1, and top-3/10/15 (InChIKey first block); the popup table can be exported to CSV
 
 ## Example Data
 
