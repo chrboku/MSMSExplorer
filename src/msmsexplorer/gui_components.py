@@ -120,8 +120,23 @@ class ToolTip:
 class SpectrumTreeView(ttk.Frame):
     """Tree view component for displaying spectra list with tag-based grouping."""
 
-    # Separator used to combine multiple filter conditions with AND logic
-    FILTER_AND_SEPARATOR = " && "
+    # Help shown in the filter popup and as tooltip on the filter description
+    FILTER_HELP_TEXT = (
+        "Any field: text found in any metadata value or the spectrum ID\n"
+        "Key / value: the key is matched exactly, the value as text\n"
+        "Key / regex: the key is matched exactly, the value as regular expression\n"
+        "All matching is case-insensitive. Empty fields are ignored; "
+        "filled fields are combined with AND."
+    )
+
+    # Layout of the grouping tag slots drawn on the main page
+    TAG_SLOT_HEIGHT = 24
+    TAG_SLOT_GAP = 6
+    TAG_CANVAS_PADDING = 4
+    TAG_SLOT_RADIUS = 8
+    TAG_SLOT_FILL = "#d9d9d9"
+    TAG_SLOT_OUTLINE = "#b5b5b5"
+    POPUP_BORDER_COLOR = "#8a8a8a"
 
     def __init__(self, parent, on_selection_changed=None):
         super().__init__(parent)
@@ -129,54 +144,69 @@ class SpectrumTreeView(ttk.Frame):
         self.parser: Optional[MGFParser] = None
         self.selected_grouping_tags: List[str] = []
         self.naming_scheme: str = "Numbered"  # Default naming scheme
-        self.filter_text: str = ""  # Current filter text
-        self.filter_job: Optional[str] = None  # Job ID for delayed filtering
+        # Simple filter fields; a field group is only applied if all its fields are filled
+        self.filter_any_var = tk.StringVar()
+        self.filter_key_var = tk.StringVar()
+        self.filter_value_var = tk.StringVar()
+        self.filter_regex_key_var = tk.StringVar()
+        self.filter_regex_var = tk.StringVar()
+        # Snapshot of the applied filter: (any text, (key, value), (key, regex))
+        self._applied_filter = ("", ("", ""), ("", ""))
+        self._suspend_filter_trace = False
+        for var in self._filter_vars():
+            var.trace_add("write", self._on_filter_var_changed)
+
+        # Currently open grouping/filter popup and the widget that opened it
+        self._active_popup: Optional[tk.Toplevel] = None
+        self._popup_anchor: Optional[tk.Misc] = None
+        # Popup widgets that must be refreshed when the grouping tags change
+        self._popup_tags_frame: Optional[ttk.Frame] = None
+        self._popup_entry_var: Optional[tk.StringVar] = None
+        self._popup_suggestions: Optional[tk.Listbox] = None
+        # Key suggestion list of the filter popup and the key field it currently serves
+        self._key_suggestions: Optional[tk.Listbox] = None
+        self._key_suggestion_target: Optional[tuple] = None
 
         self._create_widgets()
 
+        # Clicking anywhere in the main window closes an open popup
+        self.winfo_toplevel().bind("<Button-1>", self._on_root_click, add="+")
+
     def _create_widgets(self):
         """Create the tree view widgets."""
-        # Tag selection frame
+        # Grouping tags: rendered as text slots, clicking opens the edit popup
         tag_frame = ttk.LabelFrame(self, text="Grouping Tags", padding=5)
         tag_frame.pack(fill="x", padx=5, pady=5)
 
-        # Tag entry with right-click context menu
-        self.tag_var = tk.StringVar()
-        self.tag_entry = ttk.Entry(tag_frame, textvariable=self.tag_var, width=40)
-        self.tag_entry.pack(fill="x", pady=5)
-        self.tag_entry.bind("<KeyRelease>", self._on_tag_entry_change)
-        self.tag_entry.bind("<Button-3>", self._show_context_menu)  # Right-click
-        self.tag_entry.bind("<Key>", self._on_key_press)  # For intelligent deletion
-        self.tag_entry.bind(
-            "<Double-Button-1>", self._on_double_click_entry
-        )  # Double-click to select field
+        canvas_bg = ttk.Style(self).lookup("TFrame", "background") or "#f0f0f0"
+        self.tag_canvas = tk.Canvas(
+            tag_frame,
+            highlightthickness=0,
+            bd=0,
+            background=canvas_bg,
+            cursor="hand2",
+            height=self.TAG_SLOT_HEIGHT + 2 * self.TAG_CANVAS_PADDING,
+        )
+        self.tag_canvas.pack(fill="x")
+        self.tag_canvas.bind("<Button-1>", self._on_grouping_clicked)
+        self.tag_canvas.bind("<Configure>", lambda _event: self._draw_grouping_tags())
 
-        # Create context menu for metadata fields
-        self.context_menu = tk.Menu(self, tearoff=0)
-
-        # Track previous text for deletion detection
-        self.previous_text = ""
-
-        # Filter frame
+        # Filter frame: shows a description of the filter, clicking opens the popup
         filter_frame = ttk.LabelFrame(self, text="Filter", padding=5)
         filter_frame.pack(fill="x", padx=5, pady=5)
 
-        # Filter entry with responsive filtering
-        self.filter_var = tk.StringVar()
-        self.filter_entry = ttk.Entry(
-            filter_frame, textvariable=self.filter_var, width=40
+        self.filter_label = ttk.Label(
+            filter_frame,
+            text="",
+            anchor="w",
+            padding=(6, 4),
+            relief="solid",
+            cursor="hand2",
         )
-        self.filter_entry.pack(fill="x", pady=5)
-        self.filter_entry.bind("<KeyRelease>", self._on_filter_entry_change)
-
-        # Add tooltip to filter entry with help text
-        help_text = (
-            "Default: search all fields\n"
-            "$$ key: value (exact)\n"
-            "$$$ key: regex\n"
-            "Combine conditions with ' && ' (AND)"
-        )
-        self.filter_tooltip = ToolTip(self.filter_entry, help_text)
+        self.filter_label.pack(fill="x")
+        self.filter_label.bind("<Button-1>", self._on_filter_clicked)
+        self.filter_tooltip = ToolTip(self.filter_label, self.FILTER_HELP_TEXT)
+        self._update_filter_description()
 
         # Tree view frame
         tree_frame = ttk.LabelFrame(self, text="Spectra", padding=5)
@@ -201,327 +231,531 @@ class SpectrumTreeView(ttk.Frame):
     def load_data(self, parser: MGFParser):
         """Load spectra data into the tree view."""
         self.parser = parser
-        # Initialize previous text tracking
-        self.previous_text = self.tag_var.get()
         # Reset filter when loading new data
-        self.filter_var.set("")
-        self.filter_text = ""
-        if self.filter_job:
-            self.after_cancel(self.filter_job)
-            self.filter_job = None
+        self.clear_filter()
         self._populate_tree()
 
-    def _show_context_menu(self, event):
-        """Show context menu with available metadata fields."""
-        if not self.parser:
+    def _on_root_click(self, event):
+        """Close the open popup when the user clicks elsewhere in the main window."""
+        if self._active_popup is None or event.widget is self._popup_anchor:
+            return
+        self._close_popup()
+
+    def _open_popup(self, anchor: tk.Misc, build):
+        """Open a borderless popup below the anchor, closing any previously open popup.
+
+        Args:
+            anchor: Widget the popup is positioned under.
+            build: Callable that fills the given container frame with the popup content.
+        """
+        if self._active_popup is not None and self._popup_anchor is anchor:
+            self._active_popup.lift()
             return
 
-        # Clear existing menu items
-        self.context_menu.delete(0, "end")
+        self._close_popup()
 
-        # Get all available metadata keys
-        all_keys = self.parser.get_all_metadata_keys()
+        popup = tk.Toplevel(self)
+        popup.overrideredirect(True)
+        popup.transient(self.winfo_toplevel())
+        popup.configure(background=self.POPUP_BORDER_COLOR)
+        # Content goes into an inset frame so the popup keeps a thin visible edge
+        content = ttk.Frame(popup)
+        content.pack(fill="both", expand=True, padx=1, pady=1)
+        build(content)
 
-        if not all_keys:
-            self.context_menu.add_command(
-                label="No metadata fields available", state="disabled"
-            )
-        else:
-            # Add each key as a menu item
-            for key in sorted(all_keys):
-                self.context_menu.add_command(
-                    label=key, command=lambda k=key: self._add_tag_from_menu(k)
-                )
+        popup.update_idletasks()
+        width = max(anchor.winfo_width(), 360, popup.winfo_reqwidth())
+        height = popup.winfo_reqheight()
+        x = anchor.winfo_rootx()
+        y = anchor.winfo_rooty() + anchor.winfo_height()
+        # Set size and position in one call so the popup opens next to the anchor
+        # Note: lift() on an overrideredirect window resets its position on some Tk builds
+        popup.geometry(f"{width}x{height}+{x}+{y}")
+        popup.focus_force()
 
-        # Show the menu at the cursor position
-        try:
-            self.context_menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            self.context_menu.grab_release()
+        self._active_popup = popup
+        self._popup_anchor = anchor
 
-    def _add_tag_from_menu(self, tag):
-        """Add a tag from the context menu to the text field."""
-        current_text = self.tag_var.get().strip()
+    def _close_popup(self):
+        """Close the open popup, if any."""
+        popup = self._active_popup
+        self._active_popup = None
+        self._popup_anchor = None
+        self._popup_tags_frame = None
+        self._popup_entry_var = None
+        self._popup_suggestions = None
+        self._key_suggestions = None
+        self._key_suggestion_target = None
+        if popup is not None and popup.winfo_exists():
+            popup.destroy()
 
-        if current_text:
-            # Add comma separator if there's existing text
-            new_text = f"{current_text}, {tag}"
-        else:
-            new_text = tag
+    def _on_grouping_clicked(self, event=None):
+        """Open the grouping tag editor popup."""
+        self._open_popup(self.tag_canvas, self._build_grouping_popup)
 
-        self.tag_var.set(new_text)
+    def _on_filter_clicked(self, event=None):
+        """Open the filter editor popup."""
+        self._open_popup(self.filter_label, self._build_filter_popup)
 
-        # Apply grouping automatically
-        self._apply_grouping_auto()
+    def _build_grouping_popup(self, popup: ttk.Frame):
+        """Build the grouping tag editor: current tags with remove buttons plus an add section."""
+        frame = ttk.Frame(popup, padding=10)
+        frame.pack(fill="both", expand=True)
 
-    def _on_tag_entry_change(self, event=None):
-        """Handle changes in the tag entry field with automatic grouping and cleanup."""
-        current_text = self.tag_var.get()
+        ttk.Label(
+            frame, text="Current grouping tags", font=("TkDefaultFont", 9, "bold")
+        ).pack(anchor="w")
+        self._popup_tags_frame = ttk.Frame(frame)
+        self._popup_tags_frame.pack(fill="x", pady=(4, 8))
+        self._refresh_popup_tag_list()
 
-        # Clean up spacing: remove multiple spaces after commas
-        cleaned_text = self._clean_spacing(current_text)
-        if cleaned_text != current_text:
-            cursor_pos = self.tag_entry.index(tk.INSERT)
-            self.tag_var.set(cleaned_text)
-            # Try to maintain cursor position, but adjust if needed
-            new_cursor_pos = min(cursor_pos, len(cleaned_text))
-            self.tag_entry.icursor(new_cursor_pos)
-            current_text = cleaned_text
+        ttk.Separator(frame).pack(fill="x", pady=4)
 
-        # Apply grouping automatically when text changes
-        self._apply_grouping_auto()
+        ttk.Label(frame, text="Add grouping tag (type to search metadata keys)").pack(
+            anchor="w"
+        )
+        self._popup_entry_var = tk.StringVar()
+        entry = ttk.Entry(frame, textvariable=self._popup_entry_var, width=40)
+        entry.pack(fill="x", pady=(4, 4))
+        entry.bind("<KeyRelease>", lambda _event: self._refresh_suggestions())
+        entry.bind("<Return>", lambda _event: self._add_tag_from_popup())
+        entry.focus_set()
 
-        # Update previous text for next comparison
-        self.previous_text = current_text
+        self._popup_suggestions = tk.Listbox(frame, height=8, exportselection=False)
+        self._popup_suggestions.pack(fill="both", expand=True)
+        self._popup_suggestions.bind("<<ListboxSelect>>", self._on_suggestion_selected)
+        self._refresh_suggestions()
 
-    def _on_filter_entry_change(self, event=None):
-        """Handle changes in the filter entry field with delayed filtering."""
-        # Cancel any pending filter job
-        if self.filter_job:
-            self.after_cancel(self.filter_job)
-
-        # Schedule a new filter job after 2 seconds (2000ms)
-        self.filter_job = self.after(2000, self._apply_filter)
-
-    def _apply_filter(self):
-        """Apply the current filter to the tree view."""
-        self.filter_job = None
-        self.filter_text = self.filter_var.get().strip()
-        self._populate_tree()
-
-    def set_filter_text(self, filter_text: str):
-        """Replace the current filter with the given expression and apply it immediately."""
-        if self.filter_job:
-            self.after_cancel(self.filter_job)
-            self.filter_job = None
-        self.filter_var.set(filter_text)
-        self._apply_filter()
-
-    def add_filter_condition(self, condition: str):
-        """Append an additional AND-combined filter condition and apply it immediately."""
-        current_text = self.filter_var.get().strip()
-        if current_text:
-            new_text = f"{current_text}{self.FILTER_AND_SEPARATOR}{condition}"
-        else:
-            new_text = condition
-        self.set_filter_text(new_text)
-
-    def _spectrum_matches_filter(self, spectrum):
-        """Check if a spectrum matches the current filter."""
-        if not self.filter_text:
-            return True
-
-        conditions = [
-            condition.strip()
-            for condition in self.filter_text.split(self.FILTER_AND_SEPARATOR)
-            if condition.strip()
-        ]
-        if not conditions:
-            return True
-
-        return all(
-            self._condition_matches(spectrum, condition) for condition in conditions
+        ttk.Button(frame, text="Add", command=self._add_tag_from_popup).pack(
+            anchor="e", pady=(6, 0)
         )
 
-    def _condition_matches(self, spectrum, condition):
-        """Check if a spectrum matches a single filter condition."""
-        # Check for special filtering syntax
-        if condition.startswith("$$$"):
-            # Regex search in specific key: "$$$ key: regex"
-            return self._filter_by_key_regex(spectrum, condition[3:].strip())
-        elif condition.startswith("$$"):
-            # Exact submatch in specific key: "$$ key: value"
-            return self._filter_by_key_exact(spectrum, condition[2:].strip())
-        else:
-            # Default: search in all metadata values
-            for key, value in spectrum.metadata.items():
-                if value and condition in str(value).lower():
-                    return True
+    def _build_filter_popup(self, popup: ttk.Frame):
+        """Build the filter editor popup with the simple filter tab."""
+        notebook = ttk.Notebook(popup, padding=10)
+        notebook.pack(fill="both", expand=True)
+
+        simple_tab = ttk.Frame(notebook, padding=10)
+        simple_tab.columnconfigure(1, weight=1)
+        notebook.add(simple_tab, text="Simple")
+
+        def add_row(row: int, label: str, var: tk.StringVar, suggest_keys=False):
+            ttk.Label(simple_tab, text=label).grid(
+                row=row, column=0, sticky="w", padx=(0, 8), pady=2
+            )
+            entry = ttk.Entry(simple_tab, textvariable=var, width=40)
+            entry.grid(row=row, column=1, sticky="ew", pady=2)
+            if suggest_keys:
+                entry.bind(
+                    "<FocusIn>", lambda _e: self._refresh_key_suggestions(entry, var)
+                )
+                entry.bind(
+                    "<KeyRelease>",
+                    lambda e: self._on_key_field_release(e, entry, var),
+                )
+                entry.bind("<Down>", lambda _e: self._focus_key_suggestions())
+            return entry
+
+        def add_heading(row: int, text: str):
+            ttk.Label(simple_tab, text=text, font=("TkDefaultFont", 9, "bold")).grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=(8, 0)
+            )
+
+        add_heading(0, "Any field contains")
+        first_entry = add_row(1, "Text", self.filter_any_var)
+
+        add_heading(2, "Key has value")
+        add_row(3, "Key", self.filter_key_var, suggest_keys=True)
+        add_row(4, "Value contains", self.filter_value_var)
+
+        add_heading(5, "Key matches regular expression")
+        add_row(6, "Key", self.filter_regex_key_var, suggest_keys=True)
+        add_row(7, "Regex", self.filter_regex_var)
+
+        ttk.Label(
+            simple_tab,
+            text="Matching keys for the selected Key field (click to use)",
+        ).grid(row=8, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self._key_suggestions = tk.Listbox(simple_tab, height=5, exportselection=False)
+        self._key_suggestions.grid(row=9, column=0, columnspan=2, sticky="ew")
+        self._key_suggestions.bind("<<ListboxSelect>>", self._on_key_suggestion_chosen)
+        self._key_suggestions.bind("<Return>", self._on_key_suggestion_chosen)
+
+        ttk.Label(simple_tab, text=self.FILTER_HELP_TEXT, justify="left").grid(
+            row=10, column=0, columnspan=2, sticky="w", pady=(10, 0)
+        )
+        first_entry.focus_set()
+
+    def _on_key_field_release(self, event, entry: ttk.Entry, var: tk.StringVar):
+        """Refresh key suggestions after typing, ignoring pure navigation keys."""
+        if event.keysym in ("Down", "Up", "Tab", "Return", "Escape"):
+            return
+        self._refresh_key_suggestions(entry, var)
+
+    def _refresh_key_suggestions(self, entry: ttk.Entry, var: tk.StringVar):
+        """List metadata keys containing the text of the given key field (case-insensitive).
+
+        Args:
+            entry: Key field the list currently serves.
+            var: Variable of that key field.
+        """
+        if self._key_suggestions is None:
+            return
+        self._key_suggestion_target = (entry, var)
+        search_text = var.get().strip().lower()
+        keys = self.parser.get_all_metadata_keys() if self.parser else []
+        self._key_suggestions.delete(0, "end")
+        for key in keys:
+            if search_text in key.lower():
+                self._key_suggestions.insert("end", key)
+
+    def _focus_key_suggestions(self):
+        """Move focus into the suggestion list so it can be navigated with the keyboard."""
+        if self._key_suggestions is None or self._key_suggestions.size() == 0:
+            return "break"
+        self._key_suggestions.focus_set()
+        self._key_suggestions.selection_clear(0, "end")
+        self._key_suggestions.selection_set(0)
+        self._key_suggestions.activate(0)
+        return "break"
+
+    def _on_key_suggestion_chosen(self, event=None):
+        """Copy the chosen key into the active key field and return focus to it."""
+        if self._key_suggestions is None or self._key_suggestion_target is None:
+            return
+        selection = self._key_suggestions.curselection()
+        if not selection:
+            return
+        entry, var = self._key_suggestion_target
+        var.set(self._key_suggestions.get(selection[0]))
+        entry.focus_set()
+        entry.icursor("end")
+        self._refresh_key_suggestions(entry, var)
+
+    def _refresh_popup_tag_list(self):
+        """Rebuild the list of current grouping tags with remove buttons in the popup."""
+        if self._popup_tags_frame is None:
+            return
+
+        for child in self._popup_tags_frame.winfo_children():
+            child.destroy()
+
+        if not self.selected_grouping_tags:
+            ttk.Label(self._popup_tags_frame, text="No grouping tags set.").pack(
+                anchor="w"
+            )
+            return
+
+        for tag in self.selected_grouping_tags:
+            row = ttk.Frame(self._popup_tags_frame)
+            row.pack(fill="x", pady=1)
+            ttk.Button(
+                row,
+                text="-",
+                width=2,
+                command=lambda t=tag: self.remove_grouping_tag(t),
+            ).pack(side="right")
+            ttk.Label(row, text=tag).pack(side="left", fill="x", expand=True)
+
+    def _refresh_suggestions(self):
+        """Show metadata keys containing the typed text (case-insensitive) in the popup."""
+        if self._popup_suggestions is None or self._popup_entry_var is None:
+            return
+
+        search_text = self._popup_entry_var.get().strip().lower()
+        keys = self.parser.get_all_metadata_keys() if self.parser else []
+        matches = [
+            key
+            for key in keys
+            if key not in self.selected_grouping_tags
+            and (not search_text or search_text in key.lower())
+        ]
+
+        self._popup_suggestions.delete(0, "end")
+        for key in matches:
+            self._popup_suggestions.insert("end", key)
+
+    def _on_suggestion_selected(self, event=None):
+        """Copy the clicked metadata key into the popup entry."""
+        if self._popup_suggestions is None or self._popup_entry_var is None:
+            return
+        selection = self._popup_suggestions.curselection()
+        if selection:
+            self._popup_entry_var.set(self._popup_suggestions.get(selection[0]))
+
+    def _add_tag_from_popup(self):
+        """Add the text in the popup entry as a grouping tag."""
+        if self._popup_entry_var is None:
+            return
+
+        tag = self._popup_entry_var.get().strip()
+        if not tag:
+            return
+
+        if tag in self.selected_grouping_tags:
+            messagebox.showinfo(
+                "Already Added",
+                f"Key '{tag}' is already in grouping tags.",
+                parent=self._active_popup,
+            )
+            return
+
+        self._popup_entry_var.set("")
+        self.add_grouping_tag(tag)
+
+    def add_grouping_tag(self, tag: str) -> bool:
+        """Append a grouping tag and regroup immediately. Returns False if it was already set."""
+        tag = tag.strip()
+        if not tag or tag in self.selected_grouping_tags:
             return False
 
-    def _filter_by_key_exact(self, spectrum, filter_text):
-        """Filter by exact submatch in a specific key field."""
-        if ":" not in filter_text:
-            return False
+        self.selected_grouping_tags.append(tag)
+        self._on_grouping_changed()
+        return True
 
-        key_part, value_part = filter_text.split(":", 1)
-        key = key_part.strip()
-        search_value = value_part.strip().lower()
+    def remove_grouping_tag(self, tag: str):
+        """Remove a grouping tag and regroup immediately."""
+        if tag in self.selected_grouping_tags:
+            self.selected_grouping_tags.remove(tag)
+            self._on_grouping_changed()
 
-        if key in spectrum.metadata:
-            metadata_value = spectrum.metadata[key]
-            if metadata_value and search_value in str(metadata_value).lower():
-                return True
-        return False
-
-    def _filter_by_key_regex(self, spectrum, filter_text):
-        """Filter by regex match in a specific key field."""
-        import re
-
-        if ":" not in filter_text:
-            return False
-
-        key_part, regex_part = filter_text.split(":", 1)
-        key = key_part.strip()
-        regex_pattern = regex_part.strip()
-
-        if key in spectrum.metadata:
-            metadata_value = spectrum.metadata[key]
-            if metadata_value:
-                try:
-                    # Case-insensitive regex search
-                    if re.search(regex_pattern, str(metadata_value), re.IGNORECASE):
-                        return True
-                except re.error:
-                    # Invalid regex pattern - fall back to literal search
-                    if regex_pattern.lower() in str(metadata_value).lower():
-                        return True
-        return False
-
-    def _clean_spacing(self, text):
-        """Clean up spacing in the text - ensure single space after commas."""
-        import re
-
-        # Replace comma followed by multiple spaces with comma followed by single space
-        cleaned = re.sub(r",\s+", ", ", text)
-        # Remove leading/trailing spaces from the entire string
-        cleaned = cleaned.strip()
-        return cleaned
-
-    def _on_key_press(self, event):
-        """Handle key presses for intelligent field deletion."""
-        if event.keysym in ("BackSpace", "Delete"):
-            return self._handle_intelligent_field_deletion(event)
-        return None
-
-    def _handle_intelligent_field_deletion(self, event):
-        """Handle backspace/delete to remove entire fields when cursor is in a field name."""
-        current_text = self.tag_var.get()
-        cursor_pos = self.tag_entry.index(tk.INSERT)
-
-        # Find which field the cursor is currently in
-        field_info = self._get_field_at_cursor(current_text, cursor_pos)
-
-        if field_info is None:
-            # Cursor not in a field, allow normal behavior
-            return None
-
-        field_index, field_start, field_end, field_text = field_info
-
-        # Check if cursor is in the field name (not in separator)
-        if field_start <= cursor_pos <= field_end and field_text.strip():
-            # Cursor is in a field name, remove the entire field
-            self._remove_field_at_index(field_index)
-            return "break"  # Prevent default behavior
-
-        # Allow normal behavior for separators or empty areas
-        return None
-
-    def _get_field_at_cursor(self, text, cursor_pos):
-        """Get information about the field at cursor position."""
-        if not text:
-            return None
-
-        # Split by commas but keep track of positions
-        fields = []
-        current_pos = 0
-        parts = text.split(",")
-
-        for i, part in enumerate(parts):
-            field_start = current_pos
-            field_end = current_pos + len(part)
-            field_text = part.strip()
-
-            fields.append((i, field_start, field_end, field_text))
-            current_pos = field_end + 1  # +1 for comma
-
-        # Find which field contains the cursor
-        for field_index, field_start, field_end, field_text in fields:
-            if field_start <= cursor_pos <= field_end:
-                return (field_index, field_start, field_end, field_text)
-
-        return None
-
-    def _remove_field_at_index(self, field_index):
-        """Remove a field at the specified index and update the text."""
-        current_text = self.tag_var.get()
-        parts = [part.strip() for part in current_text.split(",")]
-
-        if 0 <= field_index < len(parts):
-            # Remove the field
-            parts.pop(field_index)
-
-            # Rebuild text
-            new_text = ", ".join(parts)
-            self.tag_var.set(new_text)
-
-            # Position cursor appropriately
-            if parts:
-                if field_index == 0:
-                    # Removed first field, position at start
-                    self.tag_entry.icursor(0)
-                elif field_index >= len(parts):
-                    # Removed last field, position at end
-                    self.tag_entry.icursor(len(new_text))
-                else:
-                    # Position at start of next field
-                    pos = len(", ".join(parts[:field_index])) + (
-                        2 if field_index > 0 else 0
-                    )
-                    self.tag_entry.icursor(min(pos, len(new_text)))
-            else:
-                # No fields left, position at start
-                self.tag_entry.icursor(0)
-
-            # Apply grouping with updated text
-            self._apply_grouping_auto()
-
-    def _on_double_click_entry(self, event):
-        """Handle double-click to select entire field."""
-        cursor_pos = self.tag_entry.index(tk.INSERT)
-        current_text = self.tag_var.get()
-
-        # Use the same field detection logic
-        field_info = self._get_field_at_cursor(current_text, cursor_pos)
-
-        if field_info:
-            field_index, field_start, field_end, field_text = field_info
-
-            # Skip leading whitespace
-            while field_start < field_end and current_text[field_start] == " ":
-                field_start += 1
-            # Skip trailing whitespace
-            while field_end > field_start and current_text[field_end - 1] == " ":
-                field_end -= 1
-
-            # Select the field text
-            if field_start < field_end:
-                self.tag_entry.selection_range(field_start, field_end)
-                self.tag_entry.icursor(field_end)
-
-    def _apply_grouping_auto(self):
-        """Apply grouping automatically without user action."""
-        tag_text = self.tag_var.get().strip()
-        if tag_text:
-            # Parse comma-separated tags
-            self.selected_grouping_tags = [
-                tag.strip() for tag in tag_text.split(",") if tag.strip()
-            ]
-        else:
-            self.selected_grouping_tags = []
-
+    def _on_grouping_changed(self):
+        """Redraw the tag slots, refresh the open popup, and regroup the tree."""
+        self._draw_grouping_tags()
+        self._refresh_popup_tag_list()
+        self._refresh_suggestions()
         self._populate_tree()
 
-    def _apply_grouping(self, event=None):
-        """Apply the grouping based on entered tags (legacy method)."""
-        self._apply_grouping_auto()
+    def _draw_grouping_tags(self):
+        """Draw each grouping tag as a grey rounded slot on its own line."""
+        canvas = self.tag_canvas
+        canvas.delete("all")
+
+        slot_height = self.TAG_SLOT_HEIGHT
+        gap = self.TAG_SLOT_GAP
+        pad = self.TAG_CANVAS_PADDING
+        width = max(canvas.winfo_width(), 50)
+        tags = self.selected_grouping_tags
+
+        if not tags:
+            canvas.create_text(
+                pad + 8,
+                pad + slot_height / 2,
+                text="Click to add grouping tags",
+                anchor="w",
+                fill="#7a7a7a",
+            )
+            canvas.configure(height=slot_height + 2 * pad)
+            return
+
+        for index, tag in enumerate(tags):
+            top = pad + index * (slot_height + gap)
+            self._draw_rounded_rect(
+                canvas,
+                2,
+                top,
+                width - 2,
+                top + slot_height,
+                self.TAG_SLOT_RADIUS,
+                fill=self.TAG_SLOT_FILL,
+                outline=self.TAG_SLOT_OUTLINE,
+            )
+            canvas.create_text(
+                12,
+                top + slot_height / 2,
+                text=tag,
+                anchor="w",
+                fill="black",
+            )
+
+        total_height = 2 * pad + len(tags) * slot_height + (len(tags) - 1) * gap
+        canvas.configure(height=total_height)
+
+    @staticmethod
+    def _draw_rounded_rect(canvas, x1, y1, x2, y2, radius, **kwargs):
+        """Draw a filled rectangle with rounded corners on a canvas."""
+        points = [
+            x1 + radius,
+            y1,
+            x2 - radius,
+            y1,
+            x2,
+            y1,
+            x2,
+            y1 + radius,
+            x2,
+            y2 - radius,
+            x2,
+            y2,
+            x2 - radius,
+            y2,
+            x1 + radius,
+            y2,
+            x1,
+            y2,
+            x1,
+            y2 - radius,
+            x1,
+            y1 + radius,
+            x1,
+            y1,
+        ]
+        return canvas.create_polygon(points, smooth=True, **kwargs)
+
+    def _filter_vars(self) -> List[tk.StringVar]:
+        """Return all filter field variables."""
+        return [
+            self.filter_any_var,
+            self.filter_key_var,
+            self.filter_value_var,
+            self.filter_regex_key_var,
+            self.filter_regex_var,
+        ]
+
+    def _on_filter_var_changed(self, *_args):
+        """Apply the filter in real time whenever a filter field changes."""
+        if not self._suspend_filter_trace:
+            self._apply_filter()
+
+    def _read_filter(self):
+        """Read the filter fields, dropping field groups that are not fully filled."""
+        any_text = self.filter_any_var.get().strip()
+        key_value = (
+            self.filter_key_var.get().strip(),
+            self.filter_value_var.get().strip(),
+        )
+        key_regex = (
+            self.filter_regex_key_var.get().strip(),
+            self.filter_regex_var.get().strip(),
+        )
+        if not all(key_value):
+            key_value = ("", "")
+        if not all(key_regex):
+            key_regex = ("", "")
+        return any_text, key_value, key_regex
+
+    def has_filter(self) -> bool:
+        """Return True if any filter condition is currently applied."""
+        any_text, key_value, key_regex = self._applied_filter
+        return bool(any_text or key_value[0] or key_regex[0])
+
+    def _update_filter_description(self):
+        """Show the current filter as text on the main page."""
+        if not self.has_filter():
+            description = "No filter - all spectra shown (click to add)"
+        else:
+            any_text, key_value, key_regex = self._applied_filter
+            parts = []
+            if any_text:
+                parts.append(f'any field contains "{any_text}"')
+            if key_value[0]:
+                parts.append(f'{key_value[0]} contains "{key_value[1]}"')
+            if key_regex[0]:
+                parts.append(f"{key_regex[0]} matches /{key_regex[1]}/")
+            description = "Filter: " + " AND ".join(parts)
+            if len(description) > 120:
+                description = description[:117] + "..."
+        self.filter_label.configure(text=description)
+
+    def _apply_filter(self):
+        """Apply the current filter fields to the tree view if they changed."""
+        new_filter = self._read_filter()
+        if new_filter == self._applied_filter:
+            return
+        self._applied_filter = new_filter
+        self._update_filter_description()
+        self._populate_tree()
+
+    def _set_filter_fields(self, any_text="", key_value=("", ""), key_regex=("", "")):
+        """Set all filter fields at once and apply the result a single time."""
+        self._suspend_filter_trace = True
+        try:
+            self.filter_any_var.set(any_text)
+            self.filter_key_var.set(key_value[0])
+            self.filter_value_var.set(key_value[1])
+            self.filter_regex_key_var.set(key_regex[0])
+            self.filter_regex_var.set(key_regex[1])
+        finally:
+            self._suspend_filter_trace = False
+        self._apply_filter()
+
+    def clear_filter(self):
+        """Remove all filter conditions."""
+        self._set_filter_fields()
+
+    def set_key_value_filter(self, key: str, value: str):
+        """Replace the current filter with a single key/value filter."""
+        self._set_filter_fields(key_value=(key, value))
+
+    def add_key_value_filter(self, key: str, value: str) -> bool:
+        """AND-combine a key/value condition with the current filter.
+
+        Uses the key/value fields if free, otherwise the key/regex fields.
+
+        Returns:
+            False if both field groups are already in use.
+        """
+        any_text, key_value, key_regex = self._read_filter()
+        if not key_value[0] or key_value == (key, value):
+            key_value = (key, value)
+        elif not key_regex[0]:
+            key_regex = (key, re.escape(value))
+        else:
+            return False
+        self._set_filter_fields(any_text, key_value, key_regex)
+        return True
+
+    def _spectrum_matches_filter(self, spectrum):
+        """Check if a spectrum matches all applied filter conditions."""
+        any_text, (key, value), (regex_key, pattern) = self._applied_filter
+
+        if any_text and not self._matches_any_field(spectrum, any_text.lower()):
+            return False
+        if key and not self._matches_key_value(spectrum, key, value.lower()):
+            return False
+        if regex_key and not self._matches_key_regex(spectrum, regex_key, pattern):
+            return False
+        return True
+
+    @staticmethod
+    def _matches_any_field(spectrum, text: str) -> bool:
+        """Case-insensitive substring search in all metadata values and the spectrum ID."""
+        if text in str(spectrum.spectrum_id).lower():
+            return True
+        return any(
+            value is not None and text in str(value).lower()
+            for value in spectrum.metadata.values()
+        )
+
+    @staticmethod
+    def _values_for_key(spectrum, key: str):
+        """Yield metadata values whose key equals the given key (case-insensitive)."""
+        key = key.lower()
+        for metadata_key, value in spectrum.metadata.items():
+            if value is not None and metadata_key.lower() == key:
+                yield str(value)
+
+    def _matches_key_value(self, spectrum, key: str, text: str) -> bool:
+        """Case-insensitive substring search in the values of one key."""
+        return any(
+            text in value.lower() for value in self._values_for_key(spectrum, key)
+        )
+
+    def _matches_key_regex(self, spectrum, key: str, pattern: str) -> bool:
+        """Case-insensitive regex search in the values of one key."""
+        try:
+            compiled = re.compile(pattern, re.IGNORECASE)
+        except re.error:
+            # Invalid regex pattern - fall back to literal search
+            return self._matches_key_value(spectrum, key, pattern.lower())
+        return any(
+            compiled.search(value) for value in self._values_for_key(spectrum, key)
+        )
 
     def set_grouping_tags(self, tags: List[str]):
         """Set the grouping tags from a list and refresh the hierarchy."""
-        tag_text = ", ".join(tag.strip() for tag in tags if tag.strip())
-        self.tag_var.set(tag_text)
-        self.previous_text = tag_text
-        self._apply_grouping_auto()
+        self.selected_grouping_tags = [tag.strip() for tag in tags if tag.strip()]
+        self._on_grouping_changed()
 
     def _populate_tree(self):
         """Populate the tree view with spectra using hierarchical grouping."""
@@ -598,7 +832,10 @@ class SpectrumTreeView(ttk.Frame):
         """Recursively add hierarchy to tree."""
         for key, data in hierarchy.items():
             # Create group node
-            display_text = key if key != "_ungrouped_" else "Ungrouped"
+            # Groups are keyed internally as "tag=value"; only the value is displayed
+            display_text = key.split("=", 1)[1] if "=" in key else key
+            if key == "_ungrouped_":
+                display_text = "Ungrouped"
             group_id = self.tree.insert(
                 parent_id, "end", text=display_text, tags=("group", level)
             )
@@ -1773,16 +2010,20 @@ class MetadataEditor(ttk.Frame):
             messagebox.showwarning("Error", "Could not find spectrum tree view.")
             return
 
-        spectrum_tree.set_filter_text(f"$$ {key}: {value}")
+        spectrum_tree.set_key_value_filter(key, value)
 
     def _add_filter_for_value(self, key: str, value: str):
-        """Append an AND-combined exact-match filter for key/value to the current filter."""
+        """AND-combine a key/value filter with the current filter."""
         spectrum_tree = self._find_spectrum_tree_view(self.winfo_toplevel())
         if not spectrum_tree:
             messagebox.showwarning("Error", "Could not find spectrum tree view.")
             return
 
-        spectrum_tree.add_filter_condition(f"$$ {key}: {value}")
+        if not spectrum_tree.add_key_value_filter(key, value):
+            messagebox.showinfo(
+                "Filter Full",
+                "Both the key/value and key/regex filters are already in use.",
+            )
 
     def _add_key_as_grouping_tag(self, key: str):
         """Add the selected key as a grouping tag in the spectrum tree view."""
@@ -1791,27 +2032,10 @@ class MetadataEditor(ttk.Frame):
         spectrum_tree = self._find_spectrum_tree_view(root)
 
         if spectrum_tree:
-            # Get current grouping tags
-            current_tags = spectrum_tree.tag_var.get().strip()
-
-            # Add the new key if it's not already present
-            if current_tags:
-                tags = [tag.strip() for tag in current_tags.split(",")]
-                if key not in tags:
-                    tags.append(key)
-                    new_tags = ", ".join(tags)
-                else:
-                    messagebox.showinfo(
-                        "Already Added", f"Key '{key}' is already in grouping tags."
-                    )
-                    return
-            else:
-                new_tags = key
-
-            # Update the tag entry
-            spectrum_tree.tag_var.set(new_tags)
-            spectrum_tree._on_tag_entry_change()
-
+            if not spectrum_tree.add_grouping_tag(key):
+                messagebox.showinfo(
+                    "Already Added", f"Key '{key}' is already in grouping tags."
+                )
         else:
             messagebox.showwarning("Error", "Could not find spectrum tree view.")
 
