@@ -3,7 +3,7 @@ Main application window for the MGF Explorer.
 """
 
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 import os
 import pathlib
 import re
@@ -13,6 +13,14 @@ from PIL import Image, ImageTk
 from ._version import __version__
 from .mgf_parser import MGFParser, Spectrum
 from .config import load_config, save_config
+from .common_tags import (
+    COMMON_TAG_LABELS,
+    NAMING_SCHEME_COMMON_NAME,
+    TAG_PRECURSOR_MZ,
+    get_common_tags,
+    set_common_tags,
+)
+from .massql import get_precursor_mz
 from .gui_components import (
     SpectrumTreeView,
     MetadataEditor,
@@ -243,6 +251,12 @@ class MSMSExplorerApp:
             value="Numbered",
             command=self._update_spectrum_names,
         )
+        spectrum_name_menu.add_radiobutton(
+            label=NAMING_SCHEME_COMMON_NAME,
+            variable=self.spectrum_name_var,
+            value=NAMING_SCHEME_COMMON_NAME,
+            command=self._update_spectrum_names,
+        )
 
         # Will be populated when data is loaded
         self.spectrum_name_menu = spectrum_name_menu
@@ -288,6 +302,7 @@ class MSMSExplorerApp:
 
     def _apply_persistent_options(self):
         """Apply loaded configuration to UI components."""
+        set_common_tags(self.config_data.get("common_tags"))
         grouping_tags = self.config_data.get("default_grouping_tags", [])
         if hasattr(self, "spectrum_tree"):
             self.spectrum_tree.set_grouping_tags(grouping_tags)
@@ -295,6 +310,100 @@ class MSMSExplorerApp:
         metadata_groups = self.config_data.get("metadata_groups", [])
         if hasattr(self, "metadata_editor"):
             self.metadata_editor.set_metadata_groups(metadata_groups)
+
+        if hasattr(self, "spectrum_viz"):
+            self.spectrum_viz.on_massql_annotations_toggled = (
+                self._on_massql_annotations_toggled
+            )
+            self.spectrum_viz.set_massql_display(
+                self.config_data.get("show_massql_annotations", True),
+                self.config_data.get("massql_color_fragments", True),
+                self.config_data.get("massql_show_arrows", False),
+                self.config_data.get("show_precursor_mz", True),
+            )
+            self.spectrum_viz.set_massql_annotations(
+                self.config_data.get("massql_annotations", []),
+                self.config_data.get("massql_annotation_tolerance"),
+            )
+
+    def _on_massql_annotations_toggled(self, settings: Dict[str, bool]):
+        """Persist the MassQL display options chosen in the plot menu."""
+        self.config_data.update(settings)
+        try:
+            save_config(self.config_data)
+        except Exception as exc:
+            messagebox.showerror(
+                "Save Options",
+                f"Failed to save options: {exc}",
+            )
+
+    def _on_key_preference_chosen(self, action: str, key: str, target):
+        """Store a metadata key in a group or a common tag and save the preferences.
+
+        Args:
+            action: "new_group", "group" (existing group) or "common".
+            key: Metadata key chosen in the metadata table.
+            target: Group name for "group", common tag for "common", else None.
+        """
+        if action == "common":
+            keys = [
+                existing
+                for existing in self.config_data["common_tags"][target]
+                if existing.upper() != key.upper()
+            ]
+            # An explicit choice takes priority over the other fields of the tag
+            self.config_data["common_tags"][target] = [key, *keys]
+            message = f"'{key}' is now the first {COMMON_TAG_LABELS[target]} field"
+        else:
+            groups = self.config_data["metadata_groups"]
+            if action == "new_group":
+                target = self._ask_new_group_name(groups)
+                if target is None:
+                    return
+                groups.append({"name": target, "keys": []})
+            # A key is shown only in its first group, so move it
+            for group in groups:
+                if group["name"] != target and key in group["keys"]:
+                    group["keys"].remove(key)
+            group = next(group for group in groups if group["name"] == target)
+            if key not in group["keys"]:
+                group["keys"].append(key)
+            message = f"Added '{key}' to metadata group '{target}'"
+
+        try:
+            save_config(self.config_data)
+        except Exception as exc:
+            messagebox.showerror("Save Options", f"Failed to save options: {exc}")
+            return
+
+        self._apply_persistent_options()
+        self._refresh_after_common_tag_change()
+        self.status_var.set(message)
+
+    def _ask_new_group_name(self, groups: List[Dict[str, Any]]):
+        """Ask for the name of a new metadata group; None if cancelled."""
+        existing = {group["name"] for group in groups}
+        name = simpledialog.askstring(
+            "New metadata group", "Name of the new group:", parent=self.root
+        )
+        while name is not None:
+            name = name.strip()
+            if name and name not in existing:
+                return name
+            reason = "must not be empty" if not name else f"'{name}' already exists"
+            name = simpledialog.askstring(
+                "New metadata group",
+                f"The group name {reason}. Name of the new group:",
+                parent=self.root,
+            )
+        return None
+
+    def _refresh_after_common_tag_change(self):
+        """Redraw what depends on the common tags (precursor line, spectrum names)."""
+        if hasattr(self, "spectrum_viz") and self.spectrum_viz.parser:
+            self.spectrum_viz._plot_spectra()
+        if self.parser and self.spectrum_name_var.get() == NAMING_SCHEME_COMMON_NAME:
+            self._update_spectrum_names()
 
     def _open_options_dialog(self):
         """Launch the options dialog and persist any updates."""
@@ -318,6 +427,9 @@ class MSMSExplorerApp:
             return
 
         self._apply_persistent_options()
+
+        if self.parser and self.spectrum_name_var.get() == NAMING_SCHEME_COMMON_NAME:
+            self._update_spectrum_names()  # The name keys may have changed
 
         if hasattr(self, "status_var"):
             self.status_var.set("Options updated")
@@ -569,6 +681,7 @@ class MSMSExplorerApp:
             metadata_frame, on_metadata_changed=self._on_metadata_changed
         )
         self.metadata_editor.pack(fill="both", expand=True)
+        self.metadata_editor.on_key_preference_changed = self._on_key_preference_chosen
 
         self.ion_table = IonDataTable(table_frame)
         self.ion_table.pack(fill="both", expand=True)
@@ -1051,13 +1164,13 @@ class MSMSExplorerApp:
         if not self.parser:
             return
 
-        # Clear existing field options (keep "Numbered")
+        # Clear existing field options (keep "Numbered" and the common name)
         menu = self.spectrum_name_menu
 
-        # Remove all items except "Numbered"
+        # Remove all items except the first two
         last_index = menu.index("end")
-        if last_index is not None and last_index > 0:
-            menu.delete(1, last_index)
+        if last_index is not None and last_index > 1:
+            menu.delete(2, last_index)
 
         # Add separator
         menu.add_separator()
@@ -1539,22 +1652,18 @@ class MSMSExplorerApp:
         # Add the new key-value pair
         average_spectrum.add_metadata(new_key, new_value)
 
-        # Calculate average PEPMASS if present
-        pepmass_values = []
-        for spectrum in spectra_list:
-            pepmass = spectrum.get_metadata_value("PEPMASS")
-            if pepmass:
-                try:
-                    # PEPMASS might have intensity as well, extract just the m/z
-                    pepmass_parts = pepmass.split()
-                    pepmass_mz = float(pepmass_parts[0])
-                    pepmass_values.append(pepmass_mz)
-                except (ValueError, IndexError):
-                    continue
+        # Calculate the average precursor m/z (stored in the first configured key)
+        precursor_values = [
+            mz
+            for mz in (get_precursor_mz(spectrum) for spectrum in spectra_list)
+            if mz is not None
+        ]
+        configured_keys = get_common_tags().keys[TAG_PRECURSOR_MZ]
+        precursor_key = configured_keys[0] if configured_keys else "PEPMASS"
 
-        if pepmass_values:
-            avg_pepmass = np.mean(pepmass_values)
-            average_spectrum.add_metadata("PEPMASS", f"{avg_pepmass:.6f}")
+        if precursor_values:
+            avg_precursor = np.mean(precursor_values)
+            average_spectrum.add_metadata(precursor_key, f"{avg_precursor:.6f}")
 
         # Collect unique values from all other metadata keys
         # TODO: This needs refinement - currently just concatenating unique values
@@ -1562,7 +1671,7 @@ class MSMSExplorerApp:
         for spectrum in spectra_list:
             all_keys.update(spectrum.metadata.keys())
 
-        all_keys.discard("PEPMASS")  # Already handled
+        all_keys.discard(precursor_key)  # Already handled
         all_keys.discard(new_key)  # Already set
 
         for key in all_keys:

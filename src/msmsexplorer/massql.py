@@ -15,15 +15,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .common_tags import TAG_PRECURSOR_MZ, find_common_float
 from .molecular_formula import MolecularFormula
-
-PRECURSOR_MZ_KEYS = (
-    "PEPMASS",
-    "PRECURSOR_MZ",
-    "PRECURSORMZ",
-    "PRECURSOR_M/Z",
-    "PRECURSOR MZ",
-)
 
 KEYWORDS = ("QUERY", "WHERE", "FILTER", "AND", "OR", "NOT")
 DATA_TYPES = (
@@ -68,6 +61,10 @@ UNSUPPORTED_QUALIFIERS = (
 )
 FUNCTIONS = ("FORMULA", "AMINOACIDDELTA", "RANGE", "MASSDEFECT")
 
+# Conditions that can be visualized in a spectrum, and the cap of hits per spectrum
+ANNOTATION_KINDS = ("MS2PROD", "MS2NL", "MS2DELTA")
+MAX_ANNOTATION_HITS = 100
+
 # Amino acid residue formulas (amino acid minus H2O) used by aminoaciddelta()
 AMINO_ACID_RESIDUES = {
     "G": "C2H3NO",
@@ -108,7 +105,8 @@ CONDITIONS  (<condition>=<value>)
   MS2PREC=m     precursor m/z equals m
   MS2DELTA=d    two fragments differ by d (neutral loss between fragments)
   MS2PROD=ANY   any peak (useful together with intensity qualifiers)
-  The precursor m/z is read from PEPMASS, PRECURSOR_MZ or PRECURSORMZ.
+  The precursor m/z is read from the metadata keys set for "Precursor m/z" in
+  Preferences > Common.
 
 LOGICAL OPERATORS
   AND, OR, NOT and brackets ( ) can be combined freely, e.g.
@@ -348,25 +346,17 @@ class SpectrumData:
 def get_precursor_mz(spectrum: Any) -> Optional[float]:
     """Read the precursor m/z from the spectrum metadata.
 
+    The metadata keys are the ones configured for the common tag "Precursor m/z"
+    in the preferences; the first key found is used.
+
     Args:
         spectrum (Spectrum): Spectrum with a ``metadata`` dictionary.
 
     Returns:
         Optional[float]: Precursor m/z, or None if missing or not numeric.
     """
-    by_key = {str(key).upper(): value for key, value in spectrum.metadata.items()}
-    for key in PRECURSOR_MZ_KEYS:
-        value = by_key.get(key)
-        if value is None:
-            continue
-        parts = re.split(r"[\s,;]+", str(value).strip())
-        try:
-            mz = float(parts[0])
-        except (ValueError, IndexError):
-            continue
-        if math.isfinite(mz):
-            return mz
-    return None
+    mz = find_common_float(spectrum, TAG_PRECURSOR_MZ)
+    return mz if mz is not None and math.isfinite(mz) else None
 
 
 class Node:
@@ -1162,6 +1152,109 @@ class MassQLQuery:
             self.root.evaluate(data, float(x), default_tolerance)
             for x in self._x_candidates(data, default_tolerance)
         )
+
+    def simple_condition(self) -> Condition:
+        """Return the single condition of a query that can be visualized in a spectrum.
+
+        Returns:
+            Condition: The MS2PROD, MS2NL or MS2DELTA condition of the query.
+
+        Raises:
+            MassQLError: If the query has logical operators, the variable X, value
+                lists, ANY, an EXCLUDED qualifier or another type of condition.
+        """
+        root = self.root
+        if not isinstance(root, Condition):
+            raise MassQLError(
+                "Only queries with a single condition (no AND, OR, NOT or X) "
+                "can be visualized",
+                0,
+            )
+        if root.kind not in ANNOTATION_KINDS:
+            raise MassQLError(
+                "Only MS2PROD, MS2NL and MS2DELTA conditions can be visualized",
+                root.start,
+            )
+        if root.values is None or len(root.values) != 1 or self.uses_x:
+            raise MassQLError(
+                "Only a single numeric value (no ANY, value list or X) "
+                "can be visualized",
+                root.start,
+            )
+        if root.excluded:
+            raise MassQLError("Excluded conditions cannot be visualized", root.start)
+        return root
+
+
+@dataclass(frozen=True)
+class AnnotationHit:
+    """Peaks of a spectrum that fulfill a simple MassQL condition.
+
+    Attributes:
+        kind (str): ``"MS2PROD"``, ``"MS2NL"`` or ``"MS2DELTA"``.
+        peak_indices (Tuple[int, ...]): Row indices into ``spectrum.ions``: the matched
+            fragment (MS2PROD, MS2NL) or the lighter and the heavier fragment (MS2DELTA).
+        precursor_mz (Optional[float]): Precursor m/z, from which an MS2NL was lost.
+    """
+
+    kind: str
+    peak_indices: Tuple[int, ...]
+    precursor_mz: Optional[float] = None
+
+
+def find_annotation_hits(
+    condition: Condition, spectrum: Any, default_tolerance: Tolerance
+) -> List[AnnotationHit]:
+    """Find the peaks of a spectrum that fulfill a simple condition.
+
+    Args:
+        condition (Condition): Condition returned by ``MassQLQuery.simple_condition``.
+        spectrum (Spectrum): Spectrum with ``ions`` and ``metadata``.
+        default_tolerance (Tolerance): Tolerance for conditions without a
+            TOLERANCEMZ/TOLERANCEPPM qualifier.
+
+    Returns:
+        List[AnnotationHit]: The hits, at most ``MAX_ANNOTATION_HITS``. Empty if the
+        spectrum has no peaks or (MS2NL) no known precursor m/z.
+    """
+    ions = np.asarray(spectrum.ions, dtype=float)
+    if ions.ndim != 2 or ions.shape[0] == 0 or ions.shape[1] < 2:
+        return []
+
+    order = np.argsort(ions[:, 0], kind="stable")
+    data = SpectrumData(ions[order, 0], ions[order, 1], get_precursor_mz(spectrum))
+    tolerance = condition._tol(default_tolerance)
+    mask = condition.peak_mask(data, None, default_tolerance)
+    value = condition.values[0](None)
+    hits: List[AnnotationHit] = []
+
+    if condition.kind == "MS2DELTA":
+        candidates = np.flatnonzero(mask)
+        targets = data.mz[candidates] + abs(value)
+        windows = tolerance.window(targets)
+        lows = np.searchsorted(data.mz, targets - windows, side="left")
+        highs = np.searchsorted(data.mz, targets + windows, side="right")
+        for index, low, high in zip(candidates, lows, highs):
+            for other in range(low, high):
+                if other != index and mask[other]:
+                    pair = (int(order[index]), int(order[other]))
+                    hits.append(AnnotationHit("MS2DELTA", pair))
+            if len(hits) >= MAX_ANNOTATION_HITS:
+                break
+        return hits[:MAX_ANNOTATION_HITS]
+
+    precursor = None
+    target = value
+    if condition.kind == "MS2NL":
+        if data.precursor_mz is None:
+            return []
+        precursor = data.precursor_mz
+        target = precursor - value
+    window = data.peaks_in_window(target, tolerance.window(target))
+    for index in range(window.start, window.stop):
+        if mask[index]:
+            hits.append(AnnotationHit(condition.kind, (int(order[index]),), precursor))
+    return hits[:MAX_ANNOTATION_HITS]
 
 
 # ------------------------------------------------------------------ highlighting

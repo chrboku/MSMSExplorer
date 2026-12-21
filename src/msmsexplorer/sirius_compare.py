@@ -12,6 +12,7 @@ from functools import lru_cache
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .common_tags import TAG_FORMULA, get_common_tags
 from .mgf_parser import Spectrum
 from .sirius import (
     FIELD_FORMULA,
@@ -28,15 +29,6 @@ except ImportError:
     RDKIT_AVAILABLE = False
 
 STRUCTURE_TOP_LEVELS = (1, 3, 10, 15)
-_FORMULA_KEYS = (
-    "formula",
-    "molecular_formula",
-    "molecularformula",
-    "ch$formula",
-    "compound_formula",
-    "sumformula",
-    "sum_formula",
-)
 _SMILES_KEYS = (
     "smiles",
     "ch$smiles",
@@ -271,7 +263,9 @@ class SiriusKeyDialog:
         self.dialog.resizable(False, False)
 
         values = sorted(k for k in keys if not k.upper().startswith("SIRIUS_"))
-        self.formula_var = tk.StringVar(value=detect_key(keys, _FORMULA_KEYS))
+        self.formula_var = tk.StringVar(
+            value=get_common_tags().find_key(keys, TAG_FORMULA)
+        )
         self.smiles_var = tk.StringVar(value=detect_key(keys, _SMILES_KEYS))
 
         frame = ttk.Frame(self.dialog, padding=12)

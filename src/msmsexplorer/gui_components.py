@@ -9,21 +9,38 @@ import numpy as np
 import matplotlib.pyplot as plt
 import pyperclip
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+from matplotlib.collections import LineCollection
 from matplotlib.figure import Figure
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Set, Tuple
 import re
 import threading
 import time
 from pathlib import Path
 from .mgf_parser import MGFParser, Spectrum
+from .common_tags import (
+    COMMON_TAG_LABELS,
+    NAMING_SCHEME_COMMON_NAME,
+    TAG_NAME,
+    find_common_value,
+    get_common_tags,
+    TAG_FORMULA,
+)
 from .massql import (
-    DOCUMENTATION as MASSQL_DOCUMENTATION,
     MassQLError,
     MassQLQuery,
     Tolerance,
+    get_precursor_mz,
     highlight_spans,
     parse_massql_tsv,
     strip_comments,
+)
+from .massql_help import show_massql_help
+from .massql_annotations import (
+    annotation_for_fragment,
+    compile_annotations,
+    draw_annotations,
+    draw_arrows,
+    tolerance_from_config,
 )
 
 # Natural sorting for spectrum names
@@ -456,7 +473,7 @@ class SpectrumTreeView(ttk.Frame):
         """
         tab = ttk.Frame(notebook, padding=10)
         tab.columnconfigure(0, weight=1)
-        tab.rowconfigure(6, weight=1)
+        tab.rowconfigure(1, weight=1)
         notebook.add(tab, text="MassQL")
 
         ttk.Label(
@@ -521,36 +538,12 @@ class SpectrumTreeView(ttk.Frame):
         ttk.Button(
             buttons, text="Remove MassQL filter", command=self._remove_massql
         ).pack(side="left", padx=(6, 0))
+        ttk.Button(buttons, text="Help", command=lambda: show_massql_help(tab)).pack(
+            side="right"
+        )
 
         self._massql_status = ttk.Label(tab, text="", wraplength=560, justify="left")
         self._massql_status.grid(row=4, column=0, sticky="ew", pady=(6, 0))
-
-        ttk.Label(tab, text="Reference", font=("TkDefaultFont", 9, "bold")).grid(
-            row=5, column=0, sticky="w", pady=(8, 0)
-        )
-        reference_frame = ttk.Frame(tab)
-        reference_frame.grid(row=6, column=0, sticky="nsew", pady=(4, 0))
-        reference_frame.columnconfigure(0, weight=1)
-        reference = tk.Text(
-            reference_frame,
-            height=14,
-            width=80,
-            wrap="none",
-            font="TkFixedFont",
-            background=ttk.Style(tab).lookup("TFrame", "background") or "#f0f0f0",
-        )
-        reference_scrollbar = ttk.Scrollbar(
-            reference_frame, orient="vertical", command=reference.yview
-        )
-        reference.configure(yscrollcommand=reference_scrollbar.set)
-        reference.grid(row=0, column=0, sticky="nsew")
-        reference_scrollbar.grid(row=0, column=1, sticky="ns")
-        reference.insert("1.0", MASSQL_DOCUMENTATION)
-        reference.tag_configure("heading", font=("TkFixedFont", 9, "bold"))
-        for line_number, line in enumerate(MASSQL_DOCUMENTATION.splitlines(), 1):
-            if line and line == line.upper() and not line.startswith(" "):
-                reference.tag_add("heading", f"{line_number}.0", f"{line_number}.end")
-        reference.configure(state="disabled")
 
         self._on_massql_edited()
         if self._applied_massql is not None:
@@ -1801,8 +1794,10 @@ class SpectrumTreeView(ttk.Frame):
         """Get the display name for a spectrum based on the current naming scheme."""
         if self.naming_scheme == "Numbered":
             return f"S {spectrum.spectrum_id}"
+        elif self.naming_scheme == NAMING_SCHEME_COMMON_NAME:
+            value = find_common_value(spectrum, TAG_NAME)
+            return f"{spectrum.spectrum_id}: {value or '<missing>'}"
         else:
-            # Use the specified metadata field
             value = spectrum.get_metadata_value(self.naming_scheme)
             if value:
                 return f"{spectrum.spectrum_id}: {self.naming_scheme}={value}"
@@ -1867,6 +1862,9 @@ class MetadataEditor(ttk.Frame):
         super().__init__(parent)
         self.parent = parent  # Store parent reference
         self.on_metadata_changed = on_metadata_changed
+        # Called as (action, key, target) with action "new_group", "group" or
+        # "common" so the application can store the choice in the preferences
+        self.on_key_preference_changed = None
         self.parser: Optional[MGFParser] = None
         self.selected_spectrum_ids: List[int] = []
         self.edit_var = tk.StringVar()
@@ -2298,6 +2296,8 @@ class MetadataEditor(ttk.Frame):
                 label=f"Set '{key}' as spectrum name",
                 command=lambda: self._set_key_as_spectrum_name(key),
             )
+            if key and self.on_key_preference_changed is not None:
+                self._add_preference_menus(context_menu, key)
 
         # Show menu if it has items
         if context_menu.index("end") is not None:
@@ -2305,6 +2305,46 @@ class MetadataEditor(ttk.Frame):
                 context_menu.tk_popup(event.x_root, event.y_root)
             finally:
                 context_menu.grab_release()
+
+    def _add_preference_menus(self, menu: tk.Menu, key: str):
+        """Add the submenus that store the key in a metadata group or a common tag.
+
+        Args:
+            menu: Context menu to extend.
+            key: Metadata key of the clicked row.
+        """
+        menu.add_separator()
+        group_menu = tk.Menu(menu, tearoff=0)
+        group_menu.add_command(
+            label="New group...",
+            command=lambda: self.on_key_preference_changed("new_group", key, None),
+        )
+        if self.metadata_groups:
+            group_menu.add_separator()
+        for group in self.metadata_groups:
+            name = group["name"]
+            group_menu.add_command(
+                label=f"{name} (current)" if key in group["keys"] else name,
+                state="disabled" if key in group["keys"] else "normal",
+                command=lambda name=name: self.on_key_preference_changed(
+                    "group", key, name
+                ),
+            )
+        menu.add_cascade(label=f"Add '{key}' to metadata group", menu=group_menu)
+
+        common_menu = tk.Menu(menu, tearoff=0)
+        common_keys = get_common_tags().keys
+        for tag, label in COMMON_TAG_LABELS.items():
+            keys = common_keys.get(tag, [])
+            first = bool(keys) and keys[0].upper() == key.upper()
+            common_menu.add_command(
+                label=f"{label} (current)" if first else label,
+                state="disabled" if first else "normal",
+                command=lambda tag=tag: self.on_key_preference_changed(
+                    "common", key, tag
+                ),
+            )
+        menu.add_cascade(label=f"Use '{key}' as common field", menu=common_menu)
 
     def _select_spectra_by_value(self, key: str, value: str):
         """Select all spectra that have the specified key-value pair."""
@@ -3407,8 +3447,26 @@ class RegexEditorDialog:
         self.dialog.destroy()
 
 
+PRECURSOR_LINE_GID = "precursor_mz_line"  # Marks the precursor line of a stick plot
+
+
+def _naming_value(spectrum, naming_scheme: str) -> Optional[str]:
+    """Return the name of a spectrum for a naming scheme (a metadata key or the common name tag)."""
+    if naming_scheme == NAMING_SCHEME_COMMON_NAME:
+        return find_common_value(spectrum, TAG_NAME)
+    return spectrum.get_metadata_value(naming_scheme)
+
+
+DIMMED_STICK_ALPHA = 0.25  # Opacity of the fragments not connected to the hovered one
+
+
 def _fit_spectrum_axes(figure: Figure) -> None:
-    """Fit every spectrum axis to its data and share one m/z range across them.
+    """Fit every spectrum axis so that the entire spectrum is visible.
+
+    Stick plots (drawn with ``vlines``) get the m/z range of all their sticks and
+    their precursor line, padded by 2 %, shared across the axes, and an intensity
+    range from 0 to 110 % of the highest stick. Other axes (e.g. the combined plot)
+    are autoscaled.
 
     Args:
         figure: Figure whose spectrum axes are reset.
@@ -3417,17 +3475,39 @@ def _fit_spectrum_axes(figure: Figure) -> None:
     if not axes:
         return
 
-    x_limits = []
+    x_ranges = []
+    stick_axes = []
     for ax in axes:
-        ax.set_autoscale_on(True)  # Re-enable autoscaling disabled by set_xlim/set_ylim
-        ax.relim()
-        ax.autoscale_view()
-        x_limits.append(ax.get_xlim())
+        points = [
+            segment
+            for collection in ax.collections
+            if isinstance(collection, LineCollection)
+            for segment in collection.get_segments()
+            if len(segment)
+        ]
+        if not points:
+            ax.set_autoscale_on(True)
+            ax.relim()
+            ax.autoscale_view()
+            continue
+        coordinates = np.concatenate(points)
+        top = float(coordinates[:, 1].max())
+        stick_axes.append((ax, top if top > 0 else 1.0))
+        precursors = [
+            float(line.get_xdata()[0])
+            for line in ax.lines
+            if line.get_gid() == PRECURSOR_LINE_GID
+        ]
+        x_values = np.append(coordinates[:, 0], precursors)
+        x_ranges.append((float(x_values.min()), float(x_values.max())))
 
-    x_min = min(low for low, _ in x_limits)
-    x_max = max(high for _, high in x_limits)
-    for ax in axes:
-        ax.set_xlim(x_min, x_max)
+    if stick_axes:
+        x_min = min(low for low, _ in x_ranges)
+        x_max = max(high for _, high in x_ranges)
+        padding = (x_max - x_min) * 0.02 or 1.0
+        for ax, top in stick_axes:
+            ax.set_xlim(x_min - padding, x_max + padding)
+            ax.set_ylim(0, top * 1.1)
     figure.tight_layout()
 
 
@@ -3473,8 +3553,85 @@ class SpectrumVisualization(ttk.Frame):
         # Per-axes stick data for hover/click lookup: {ax: {...}}
         self._hover_axis_data: Dict[Any, Dict[str, Any]] = {}
         self._hover_annotation = None
+        # Transient arrows shown for the hovered fragment, and what they belong to
+        self._hover_arrow_artists: List[Any] = []
+        self._hover_arrow_key: Optional[Tuple[Any, int]] = None
+        # Emphasized fragment: (ax, hovered index, connected indices) or None
+        self._emphasis: Optional[Tuple[Any, int, Set[int]]] = None
+        self.show_precursor_mz = tk.BooleanVar(value=True)
+        # MassQL annotations drawn into the plots (set from the preferences)
+        self.show_massql_annotations = tk.BooleanVar(value=True)
+        self.massql_color_fragments = tk.BooleanVar(value=True)
+        self.massql_show_arrows = tk.BooleanVar(value=False)
+        self._massql_annotations: List[Any] = []
+        self._massql_raw_annotations: List[Dict[str, Any]] = []
+        self._massql_tolerance = Tolerance(0.01, "Da")
+        # Callback taking a dict with the three MassQL display settings
+        self.on_massql_annotations_toggled = None
 
         self._create_widgets()
+
+    def set_massql_annotations(
+        self, annotations: List[Dict[str, Any]], tolerance: Optional[Dict[str, Any]]
+    ):
+        """Set the MassQL annotations to draw and replot.
+
+        Args:
+            annotations: Configured entries with name, query, color and enabled.
+            tolerance: Default tolerance as dictionary with value and unit.
+        """
+        self._massql_raw_annotations = list(annotations or [])
+        self._massql_annotations = compile_annotations(self._massql_raw_annotations)
+        self._massql_tolerance = tolerance_from_config(tolerance)
+        if self.parser:
+            self._plot_spectra()
+
+    def set_massql_display(
+        self,
+        show: bool,
+        color_fragments: bool,
+        show_arrows: bool,
+        show_precursor_mz: bool = True,
+    ):
+        """Set the MassQL and precursor display options and replot.
+
+        Args:
+            show: Show the annotations at all.
+            color_fragments: Color fragments matching an annotation.
+            show_arrows: Draw arrows for neutral losses and fragment differences.
+            show_precursor_mz: Show the precursor m/z line and value.
+        """
+        self.show_massql_annotations.set(bool(show))
+        self.massql_color_fragments.set(bool(color_fragments))
+        self.massql_show_arrows.set(bool(show_arrows))
+        self.show_precursor_mz.set(bool(show_precursor_mz))
+        if self.parser:
+            self._plot_spectra()
+
+    def _on_show_massql_annotations_change(self):
+        """Replot after the user changed a display option and report the options."""
+        self._plot_spectra()
+        if self.on_massql_annotations_toggled is not None:
+            self.on_massql_annotations_toggled(
+                {
+                    "show_massql_annotations": self.show_massql_annotations.get(),
+                    "massql_color_fragments": self.massql_color_fragments.get(),
+                    "massql_show_arrows": self.massql_show_arrows.get(),
+                    "show_precursor_mz": self.show_precursor_mz.get(),
+                }
+            )
+
+    def _active_massql_annotations(self) -> List[Any]:
+        """Return the annotations to draw, or an empty list if they are hidden."""
+        return self._massql_annotations if self.show_massql_annotations.get() else []
+
+    def _fragment_color_annotations(self) -> List[Any]:
+        """Return the annotations used to color fragments, or an empty list."""
+        return (
+            self._active_massql_annotations()
+            if self.massql_color_fragments.get()
+            else []
+        )
 
     def _create_widgets(self):
         """Create the visualization widgets."""
@@ -3583,8 +3740,34 @@ class SpectrumVisualization(ttk.Frame):
             command=self._plot_spectra,
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=2)
 
+        ttk.Checkbutton(
+            frame,
+            text="Show precursor m/z",
+            variable=self.show_precursor_mz,
+            command=self._on_show_massql_annotations_change,
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=2)
+
+        ttk.Checkbutton(
+            frame,
+            text="Show MassQL annotations",
+            variable=self.show_massql_annotations,
+            command=self._on_show_massql_annotations_change,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Checkbutton(
+            frame,
+            text="Color matching fragments",
+            variable=self.massql_color_fragments,
+            command=self._on_show_massql_annotations_change,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=(18, 0), pady=2)
+        ttk.Checkbutton(
+            frame,
+            text="Add arrows (neutral losses, deltas)",
+            variable=self.massql_show_arrows,
+            command=self._on_show_massql_annotations_change,
+        ).grid(row=6, column=0, columnspan=2, sticky="w", padx=(18, 0), pady=2)
+
         ttk.Label(frame, text="PPM tolerance:").grid(
-            row=3, column=0, sticky="w", pady=2
+            row=7, column=0, sticky="w", pady=2
         )
         ppm_spinbox = ttk.Spinbox(
             frame,
@@ -3595,11 +3778,11 @@ class SpectrumVisualization(ttk.Frame):
             textvariable=self.ppm_tolerance,
             command=self._on_ppm_change,
         )
-        ppm_spinbox.grid(row=3, column=1, sticky="w", pady=2)
+        ppm_spinbox.grid(row=7, column=1, sticky="w", pady=2)
         ppm_spinbox.bind("<KeyRelease>", self._on_ppm_change)
 
         ttk.Label(frame, text="Top fragments:").grid(
-            row=4, column=0, sticky="w", pady=2
+            row=8, column=0, sticky="w", pady=2
         )
         fragments_spinbox = ttk.Spinbox(
             frame,
@@ -3610,7 +3793,7 @@ class SpectrumVisualization(ttk.Frame):
             textvariable=self.top_fragments_count,
             command=self._on_fragments_count_change,
         )
-        fragments_spinbox.grid(row=4, column=1, sticky="w", pady=2)
+        fragments_spinbox.grid(row=8, column=1, sticky="w", pady=2)
         fragments_spinbox.bind("<KeyRelease>", self._on_fragments_count_change)
 
         def create_popup_window():
@@ -3618,17 +3801,17 @@ class SpectrumVisualization(ttk.Frame):
             self._create_popup_window()
 
         ttk.Button(frame, text="Create Popup", command=create_popup_window).grid(
-            row=5, column=0, columnspan=2, sticky="w", pady=(10, 0)
+            row=9, column=0, columnspan=2, sticky="w", pady=(10, 0)
         )
 
         ttk.Separator(frame, orient="horizontal").grid(
-            row=6, column=0, columnspan=2, sticky="ew", pady=(10, 5)
+            row=10, column=0, columnspan=2, sticky="ew", pady=(10, 5)
         )
         ttk.Label(frame, text="Plot navigation:").grid(
-            row=7, column=0, columnspan=2, sticky="w"
+            row=11, column=0, columnspan=2, sticky="w"
         )
         self._create_navigation_controls(frame).grid(
-            row=8, column=0, columnspan=2, sticky="w", pady=(2, 0)
+            row=12, column=0, columnspan=2, sticky="w", pady=(2, 0)
         )
 
         popup.update_idletasks()
@@ -3813,7 +3996,14 @@ class SpectrumVisualization(ttk.Frame):
             "mz": float(mz_values[idx]),
             "intensity": float(data["intensity"][idx]),
             "y": float(data["plotted"][idx]),
+            "descriptions": data.get("descriptions", {}).get(idx),
+            "index": idx,
         }
+
+    @staticmethod
+    def _fragment_text(mz: float, descriptions: Optional[List[str]] = None) -> str:
+        """Return the hover/pin text: the m/z and one line per MassQL annotation role."""
+        return "\n".join([f"m/z: {mz:.4f}", *(descriptions or [])])
 
     def _is_pinned(self, spectrum_id, mz: float) -> bool:
         """Return True if the fragment at the given m/z is pinned for the spectrum."""
@@ -3852,6 +4042,89 @@ class SpectrumVisualization(ttk.Frame):
             self._hover_annotation.set_visible(False)
             self.canvas.draw_idle()
 
+    @staticmethod
+    def _stick_mode(emphasis, index: int) -> str:
+        """Return "bold", "normal" or "dim" for a stick given the emphasis state."""
+        if emphasis is None:
+            return "normal"
+        _, hovered, connected = emphasis
+        if index == hovered:
+            return "bold"
+        return "normal" if index in connected else "dim"
+
+    def _apply_stick_emphasis(self, new_emphasis):
+        """Emphasize the hovered fragment and the fragments connected to it.
+
+        The hovered fragment gets a thicker line, connected fragments (start and end
+        of a neutral loss) stay unchanged and all other fragments of the spectrum
+        become fainter and thinner. Only sticks whose appearance changes are touched.
+
+        Args:
+            new_emphasis: Tuple (ax, hovered index, set of connected indices), or None
+                to restore all sticks.
+        """
+        old_emphasis = self._emphasis
+        self._emphasis = new_emphasis
+        if old_emphasis is not None and (
+            new_emphasis is None or new_emphasis[0] is not old_emphasis[0]
+        ):
+            self._restyle_sticks(old_emphasis[0], old_emphasis, None)
+            old_emphasis = None
+        if new_emphasis is not None:
+            self._restyle_sticks(new_emphasis[0], old_emphasis, new_emphasis)
+        self.canvas.draw_idle()
+
+    def _restyle_sticks(self, ax, old_emphasis, new_emphasis):
+        """Restyle the sticks of one axes whose mode differs between two states."""
+        data = self._hover_axis_data[ax]
+        styles = data.setdefault("styles", {})
+        factors = {"bold": 1.6, "normal": 1.0, "dim": 0.5}
+        for index, artists in data["sticks"].items():
+            mode = self._stick_mode(new_emphasis, index)
+            if mode == self._stick_mode(old_emphasis, index):
+                continue
+            for artist in artists:
+                if artist not in styles:
+                    styles[artist] = (artist.get_linewidth()[0], artist.get_alpha())
+                linewidth, alpha = styles[artist]
+                artist.set_linewidth(linewidth * factors[mode])
+                artist.set_alpha(DIMMED_STICK_ALPHA if mode == "dim" else alpha)
+
+    def _update_hover_effects(self, hit):
+        """Show the neutral loss arrows of the hovered fragment and emphasize it.
+
+        The arrows appear even if arrows are switched off in the plot menu.
+
+        Args:
+            hit: Result of ``_find_ion_at_event``, or None if no fragment is hovered.
+        """
+        key = None if hit is None else (hit["ax"], hit["index"])
+        if key == self._hover_arrow_key:
+            return
+        self._hover_arrow_key = key
+        had_arrows = bool(self._hover_arrow_artists)
+        for artist in self._hover_arrow_artists:
+            try:
+                artist.remove()
+            except (ValueError, NotImplementedError):
+                pass  # Already gone, e.g. the figure was cleared
+        self._hover_arrow_artists = []
+
+        if hit is None:
+            self._apply_stick_emphasis(None)
+        else:
+            arrows = [
+                arrow
+                for arrow in self._hover_axis_data[hit["ax"]].get("arrows", [])
+                if hit["index"] in arrow.peaks
+            ]
+            connected = {index for arrow in arrows for index in arrow.peaks}
+            self._apply_stick_emphasis((hit["ax"], hit["index"], connected))
+            if not self.massql_show_arrows.get():
+                self._hover_arrow_artists = draw_arrows(hit["ax"], arrows)
+        if had_arrows or self._hover_arrow_artists:
+            self.canvas.draw_idle()
+
     def _on_canvas_motion(self, event):
         """Show the m/z value of the fragment under the cursor."""
         if self._nav_drag is not None:
@@ -3862,11 +4135,12 @@ class SpectrumVisualization(ttk.Frame):
             return
 
         hit = self._find_ion_at_event(event)
+        self._update_hover_effects(hit)
         if hit is None or self._is_pinned(hit["spectrum_id"], hit["mz"]):
             self._hide_hover_annotation()
             return
 
-        text = f"m/z: {hit['mz']:.4f}"
+        text = self._fragment_text(hit["mz"], hit["descriptions"])
         if (
             self._hover_annotation is None
             or self._hover_annotation.axes is not hit["ax"]
@@ -3887,9 +4161,9 @@ class SpectrumVisualization(ttk.Frame):
             event.dblclick
             and event.button == 1
             and event.inaxes is not None
-            and self._is_ctrl_pressed(event)
+            and (self._is_ctrl_pressed(event) or not self.toolbar.mode)
         ):
-            # CTRL + double-click resets the view to fit the data
+            # Double-click resets the view to fit the entire spectrum
             self._nav_drag = None
             _fit_spectrum_axes(self.figure)
             self.canvas.draw_idle()
@@ -3925,7 +4199,7 @@ class SpectrumVisualization(ttk.Frame):
             hit["ax"],
             hit["mz"],
             hit["y"],
-            f"m/z: {hit['mz']:.4f}",
+            self._fragment_text(hit["mz"], hit["descriptions"]),
             pinned=True,
         )
         self.canvas.draw_idle()
@@ -4020,6 +4294,9 @@ class SpectrumVisualization(ttk.Frame):
         self.axes = []  # Reset axes list
         self._hover_axis_data = {}  # Figure was cleared, so artists are gone
         self._hover_annotation = None
+        self._hover_arrow_artists = []
+        self._hover_arrow_key = None
+        self._emphasis = None
 
         if not self.parser or not self.selected_spectrum_ids:
             ax = self.figure.add_subplot(111)
@@ -4069,6 +4346,11 @@ class SpectrumVisualization(ttk.Frame):
                 mz_values = spectrum.ions[:, 0]
                 global_mz_min = min(global_mz_min, mz_values.min())
                 global_mz_max = max(global_mz_max, mz_values.max())
+            # The precursor is usually heavier than all fragments
+            precursor = self._get_precursor_mass_from_spectrum(spectrum)
+            if precursor is not None and self.show_precursor_mz.get():
+                global_mz_min = min(global_mz_min, precursor)
+                global_mz_max = max(global_mz_max, precursor)
 
         # Add some padding to the limits
         if global_mz_min != float("inf") and global_mz_max != float("-inf"):
@@ -4105,13 +4387,14 @@ class SpectrumVisualization(ttk.Frame):
         if performance_warning:
             self.figure.suptitle(performance_warning, fontsize=10, color="red", y=0.98)
 
-        # Minimize space between subplots
+        # Minimize space between subplots, leaving room for the precursor m/z labels
+        hspace = 0.25 if self.show_precursor_mz.get() else 0.1
         self.figure.tight_layout(pad=0.5, h_pad=0.2)
         # Adjust layout to make room for the warning if present
         if performance_warning:
-            self.figure.subplots_adjust(top=0.94, hspace=0.1)
+            self.figure.subplots_adjust(top=0.94, hspace=hspace)
         else:
-            self.figure.subplots_adjust(hspace=0.1)
+            self.figure.subplots_adjust(hspace=hspace)
         self.canvas.draw()
 
     def _plot_combined_spectra(self, selected_spectra):
@@ -4223,6 +4506,11 @@ class SpectrumVisualization(ttk.Frame):
                     y_intensities.append(rel_intensity)
 
             if len(x_positions) > 1:
+                match = annotation_for_fragment(
+                    self._fragment_color_annotations(),
+                    group_mz,
+                    self._massql_tolerance,
+                )
                 # Plot line connecting the same fragment across spectra
                 ax.plot(
                     x_positions,
@@ -4231,7 +4519,8 @@ class SpectrumVisualization(ttk.Frame):
                     alpha=0.7,
                     linewidth=2,
                     markersize=6,
-                    label=f"m/z {group_mz:.4f}",
+                    label=f"m/z {group_mz:.4f}" + (f" ({match.name})" if match else ""),
+                    **({"color": match.color} if match else {}),
                 )
 
         # Set x-axis to show spectrum names
@@ -4325,7 +4614,7 @@ class SpectrumVisualization(ttk.Frame):
             return f"S {spectrum_id}"
         else:
             # Use the metadata value for the naming key
-            name_value = spectrum.get_metadata_value(self.naming_scheme)
+            name_value = _naming_value(spectrum, self.naming_scheme)
             if name_value:
                 return str(name_value)
             else:
@@ -4340,7 +4629,15 @@ class SpectrumVisualization(ttk.Frame):
         # Get the root window from the widget hierarchy
         root = self.winfo_toplevel()
         popup = SpectrumPopupWindow(
-            root, self.parser, self.selected_spectrum_ids, self.naming_scheme
+            root,
+            self.parser,
+            self.selected_spectrum_ids,
+            self.naming_scheme,
+            massql_annotations=self._massql_raw_annotations,
+            massql_tolerance=self._massql_tolerance,
+            show_massql_annotations=self.show_massql_annotations.get(),
+            massql_color_fragments=self.massql_color_fragments.get(),
+            massql_show_arrows=self.massql_show_arrows.get(),
         )
         popup.show()
 
@@ -4368,10 +4665,11 @@ class SpectrumVisualization(ttk.Frame):
         plotted_values = self._transform_intensities(intensity_values)
 
         # Create stick plot with different colors for highlighted vs normal ions
+        sticks: Dict[int, List[Any]] = {}
         for i, (mz, plotted) in enumerate(zip(mz_values, plotted_values)):
             color = "green" if i in highlighted_indices else "blue"
             linewidth = 2.0 if i in highlighted_indices else 1.5
-            ax.vlines(mz, 0, plotted, colors=color, linewidth=linewidth)
+            sticks[i] = [ax.vlines(mz, 0, plotted, colors=color, linewidth=linewidth)]
 
         # Store stick data so the hover/pin handlers can locate fragments
         self._hover_axis_data[ax] = {
@@ -4379,40 +4677,34 @@ class SpectrumVisualization(ttk.Frame):
             "mz": np.asarray(mz_values, dtype=float),
             "intensity": np.asarray(intensity_values, dtype=float),
             "plotted": np.asarray(plotted_values, dtype=float),
+            "sticks": sticks,
         }
 
-        # Add precursor mass line if available
+        # Faint precursor m/z line with its value above the plot
         precursor_mass = self._get_precursor_mass_from_spectrum(spectrum)
-        if precursor_mass is not None:
-            # Check if precursor mass is within the current plot range
-            x_min, x_max = ax.get_xlim()
-            if mz_limits:
-                x_min, x_max = mz_limits
-            elif len(mz_values) > 0:
-                x_min = mz_values.min() * 0.95
-                x_max = mz_values.max() * 1.05
-
-            if x_min <= precursor_mass <= x_max:
-                y_max = plotted_values.max() if len(plotted_values) > 0 else 1
-                ax.axvline(
-                    precursor_mass,
-                    color="grey",
-                    linestyle="--",
-                    linewidth=1.5,
-                    alpha=0.7,
-                    label=f"Precursor: {precursor_mass:.4f}",
-                )
-                # Add a small text label at the top
-                ax.text(
-                    precursor_mass,
-                    y_max * 1.05,
-                    f"M: {precursor_mass:.2f}",
-                    ha="center",
-                    va="bottom",
-                    fontsize=8,
-                    color="grey",
-                    rotation=90,
-                )
+        precursor_label = None
+        if precursor_mass is not None and self.show_precursor_mz.get():
+            ax.axvline(
+                precursor_mass,
+                color="grey",
+                linestyle="--",
+                linewidth=1.2,
+                alpha=0.6,
+                zorder=0.5,
+                gid=PRECURSOR_LINE_GID,
+            )
+            precursor_label = ax.text(
+                precursor_mass,
+                1.0,
+                f"{precursor_mass:.4f}",
+                transform=ax.get_xaxis_transform(),
+                ha="center",
+                va="bottom",
+                fontsize=8,
+                color="grey",
+                alpha=0.8,
+                clip_on=False,
+            )
 
         # Only show x-axis label and ticks on the last spectrum
         if is_last:
@@ -4437,6 +4729,24 @@ class SpectrumVisualization(ttk.Frame):
         if len(plotted_values) > 0:
             ax.set_ylim(0, plotted_values.max() * 1.1)
 
+        result = draw_annotations(
+            ax,
+            spectrum,
+            plotted_values,
+            self._active_massql_annotations(),
+            self._massql_tolerance,
+            self.massql_color_fragments.get(),
+            self.massql_show_arrows.get(),
+        )
+        descriptions = result.descriptions
+        self._hover_axis_data[ax]["descriptions"] = descriptions
+        self._hover_axis_data[ax]["arrows"] = result.arrows
+        for index, artists in result.peak_artists.items():
+            sticks[index].extend(artists)
+
+        if precursor_label is not None:
+            self._keep_label_within_view(ax, precursor_mass, precursor_label)
+
         # Redraw pinned annotations belonging to this spectrum
         for pin in self._pinned_ions:
             if pin["spectrum_id"] != spectrum.spectrum_id:
@@ -4446,31 +4756,28 @@ class SpectrumVisualization(ttk.Frame):
                 ax,
                 float(mz_values[idx]),
                 float(plotted_values[idx]),
-                f"m/z: {pin['mz']:.4f}",
+                self._fragment_text(float(pin["mz"]), descriptions.get(idx)),
                 pinned=True,
             )
 
-    def _get_precursor_mass_from_spectrum(self, spectrum):
-        """Extract precursor mass from spectrum metadata."""
-        # Common precursor mass key names to check
-        mass_keys = [
-            "pepmass",
-            "PEPMASS",
-            "precursor_mass",
-            "PRECURSOR_MASS",
-            "precursormass",
-        ]
+    @staticmethod
+    def _keep_label_within_view(ax, x: float, label) -> None:
+        """Show the label only while its m/z is inside the visible x range.
 
-        for key in mass_keys:
-            value = spectrum.get_metadata_value(key)
-            if value:
-                try:
-                    # Handle different formats like "123.456" or "123.456 2" (mass and charge)
-                    mass_str = value.strip().split()[0]  # Take first part (mass)
-                    return float(mass_str)
-                except (ValueError, IndexError):
-                    continue
-        return None
+        The label sits outside the axes, so clipping cannot hide it when the user
+        zooms or pans the precursor out of view.
+        """
+
+        def update(changed_ax) -> None:
+            low, high = sorted(changed_ax.get_xlim())
+            label.set_visible(low <= x <= high)
+
+        update(ax)
+        ax.callbacks.connect("xlim_changed", update)
+
+    def _get_precursor_mass_from_spectrum(self, spectrum):
+        """Extract the precursor m/z using the configured common tag keys."""
+        return get_precursor_mz(spectrum)
 
     def clear_plot(self):
         """Clear the plot and reset to empty state."""
@@ -4926,26 +5233,8 @@ class IonDataTable(ttk.Frame):
         )
 
     def _get_precursor_mass(self, spectrum):
-        """Extract precursor mass from spectrum metadata."""
-        # Common precursor mass key names to check
-        mass_keys = [
-            "pepmass",
-            "PEPMASS",
-            "precursor_mass",
-            "PRECURSOR_MASS",
-            "precursormass",
-        ]
-
-        for key in mass_keys:
-            value = spectrum.get_metadata_value(key)
-            if value:
-                try:
-                    # Handle different formats like "123.456" or "123.456 2" (mass and charge)
-                    mass_str = value.strip().split()[0]  # Take first part (mass)
-                    return float(mass_str)
-                except (ValueError, IndexError):
-                    continue
-        return None
+        """Extract the precursor m/z using the configured common tag keys."""
+        return get_precursor_mz(spectrum)
 
     def clear_data(self):
         """Clear all data from the tables."""
@@ -6642,19 +6931,8 @@ class FragmentAnnotationDialog:
 
         max_mz = 0
         for spectrum in self.spectra:
-            # Try to get precursor m/z from metadata
-            precursor_mz = None
-
-            # Common metadata keys for precursor m/z
-            for key in ["PEPMASS", "pepmass", "precursor_mz", "PRECURSOR_MZ"]:
-                value = spectrum.metadata.get(key)
-                if value:
-                    try:
-                        # PEPMASS might be "123.456 1+" format, so take first part
-                        precursor_mz = float(str(value).split()[0])
-                        break
-                    except (ValueError, IndexError):
-                        continue
+            # Precursor m/z from the configured common tag keys
+            precursor_mz = get_precursor_mz(spectrum)
 
             # If not found in metadata, use the highest m/z from ions as approximation
             if precursor_mz is None and spectrum.ions:
@@ -6719,7 +6997,9 @@ class FragmentAnnotationDialog:
             wraplength=300,
         ).pack(anchor="w")
 
-        self.formula_tags_var = tk.StringVar(value="formula, FORMULA, smiles, SMILES")
+        self.formula_tags_var = tk.StringVar(
+            value=", ".join(get_common_tags().keys[TAG_FORMULA])
+        )
         formula_entry = ttk.Entry(formula_frame, textvariable=self.formula_tags_var)
         formula_entry.pack(fill="x", pady=(5, 0))
 
@@ -7885,11 +8165,21 @@ class SpectrumPopupWindow:
         parser: MGFParser,
         selected_spectrum_ids: List[int],
         naming_scheme: str = "Numbered",
+        massql_annotations: Optional[List[Dict[str, Any]]] = None,
+        massql_tolerance: Optional[Tolerance] = None,
+        show_massql_annotations: bool = True,
+        massql_color_fragments: bool = True,
+        massql_show_arrows: bool = False,
     ):
         self.parent = parent
         self.parser = parser
         self.selected_spectrum_ids = selected_spectrum_ids[:]  # Create a copy
         self.naming_scheme = naming_scheme
+        self.massql_annotations = massql_annotations or []
+        self.massql_tolerance = massql_tolerance or Tolerance(0.01, "Da")
+        self.show_massql_annotations = show_massql_annotations
+        self.massql_color_fragments = massql_color_fragments
+        self.massql_show_arrows = massql_show_arrows
         self.popup = None
 
     def show(self):
@@ -7925,6 +8215,12 @@ class SpectrumPopupWindow:
         self.spectrum_viz = SpectrumVisualizationPopup(viz_frame)
         self.spectrum_viz.naming_scheme = self.naming_scheme  # Set the naming scheme
         self.spectrum_viz.pack(fill="both", expand=True)
+        self.spectrum_viz.set_massql_annotations(
+            self.massql_annotations, self.massql_tolerance
+        )
+        self.spectrum_viz.show_massql_annotations.set(self.show_massql_annotations)
+        self.spectrum_viz.massql_color_fragments.set(self.massql_color_fragments)
+        self.spectrum_viz.massql_show_arrows.set(self.massql_show_arrows)
         self.spectrum_viz.load_data(self.parser, self.selected_spectrum_ids)
 
         # Right side: Metadata and ion data
@@ -8415,8 +8711,37 @@ class SpectrumVisualizationPopup(ttk.Frame):
             value=15
         )  # Number of top fragments to show
         self.naming_scheme = "Numbered"  # Current spectrum naming scheme
+        self.show_massql_annotations = tk.BooleanVar(value=True)
+        self.massql_color_fragments = tk.BooleanVar(value=True)
+        self.massql_show_arrows = tk.BooleanVar(value=False)
+        self._massql_annotations: List[Any] = []
+        self._massql_tolerance = Tolerance(0.01, "Da")
 
         self._create_widgets()
+
+    def set_massql_annotations(
+        self, annotations: List[Dict[str, Any]], tolerance: Optional[Any]
+    ):
+        """Set the MassQL annotations to draw (call before loading the data).
+
+        Args:
+            annotations: Configured entries with name, query, color and enabled.
+            tolerance: Default tolerance as Tolerance or dictionary with value and unit.
+        """
+        self._massql_annotations = compile_annotations(annotations)
+        self._massql_tolerance = tolerance_from_config(tolerance)
+
+    def _active_massql_annotations(self) -> List[Any]:
+        """Return the annotations to draw, or an empty list if they are hidden."""
+        return self._massql_annotations if self.show_massql_annotations.get() else []
+
+    def _fragment_color_annotations(self) -> List[Any]:
+        """Return the annotations used to color fragments, or an empty list."""
+        return (
+            self._active_massql_annotations()
+            if self.massql_color_fragments.get()
+            else []
+        )
 
     def _create_widgets(self):
         """Create the visualization widgets."""
@@ -8439,6 +8764,27 @@ class SpectrumVisualizationPopup(ttk.Frame):
             variable=self.show_combined_plot,
             command=self._plot_spectra,
         ).pack(side="left", padx=(0, 10))
+
+        massql_row = ttk.Frame(self)
+        massql_row.pack(fill="x", padx=5)
+        ttk.Checkbutton(
+            massql_row,
+            text="Show MassQL annotations",
+            variable=self.show_massql_annotations,
+            command=self._plot_spectra,
+        ).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(
+            massql_row,
+            text="Color matching fragments",
+            variable=self.massql_color_fragments,
+            command=self._plot_spectra,
+        ).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(
+            massql_row,
+            text="Add arrows",
+            variable=self.massql_show_arrows,
+            command=self._plot_spectra,
+        ).pack(side="left")
 
         # PPM tolerance for fragment matching in combined plot
         ttk.Label(controls_frame, text="PPM tolerance:").pack(side="left", padx=(0, 2))
@@ -8479,6 +8825,8 @@ class SpectrumVisualizationPopup(ttk.Frame):
         toolbar_frame.pack(fill="x", padx=5, pady=(0, 5))
         self.toolbar = NavigationToolbar2Tk(self.canvas, toolbar_frame)
         self.toolbar.update()
+
+    def _get_spectrum_display_name(self, spectrum_or_id):
         """Get the display name for a spectrum based on the current naming scheme."""
         # Handle both spectrum objects and spectrum IDs
         if isinstance(spectrum_or_id, (str, int)):
@@ -8502,7 +8850,7 @@ class SpectrumVisualizationPopup(ttk.Frame):
             return f"S {spectrum_id}"
         else:
             # Use the metadata value for the naming key
-            name_value = spectrum.get_metadata_value(self.naming_scheme)
+            name_value = _naming_value(spectrum, self.naming_scheme)
             if name_value:
                 return str(name_value)
             else:
@@ -8515,14 +8863,19 @@ class SpectrumVisualizationPopup(ttk.Frame):
         self._plot_spectra()
 
     def _on_canvas_press(self, event):
-        """Reset the view to fit the data on CTRL + double-click."""
+        """Reset the view to fit the entire spectrum on double-click."""
         gui_event = getattr(event, "guiEvent", None)
         ctrl_pressed = bool(getattr(gui_event, "state", 0) & 0x0004)
-        if event.dblclick and event.button == 1 and event.inaxes and ctrl_pressed:
+        if (
+            event.dblclick
+            and event.button == 1
+            and event.inaxes
+            and (ctrl_pressed or not self.toolbar.mode)
+        ):
             _fit_spectrum_axes(self.figure)
             self.canvas.draw_idle()
 
-    def _get_spectrum_display_name(self, spectrum_or_id):
+    def _plot_spectra(self):
         """Plot the selected spectra."""
         self.figure.clear()
 
@@ -8631,6 +8984,16 @@ class SpectrumVisualizationPopup(ttk.Frame):
         if len(intensity_values) > 0:
             ax.set_ylim(0, intensity_values.max() * 1.1)
 
+        draw_annotations(
+            ax,
+            spectrum,
+            intensity_values,
+            self._active_massql_annotations(),
+            self._massql_tolerance,
+            self.massql_color_fragments.get(),
+            self.massql_show_arrows.get(),
+        )
+
     def _plot_combined_spectra(self, selected_spectra):
         """Plot all selected spectra in a combined plot with fragment matching."""
         # Limit to 10 spectra
@@ -8731,6 +9094,11 @@ class SpectrumVisualizationPopup(ttk.Frame):
                     y_intensities.append(rel_intensity)
 
             if len(x_positions) > 1:
+                match = annotation_for_fragment(
+                    self._fragment_color_annotations(),
+                    group_mz,
+                    self._massql_tolerance,
+                )
                 ax.plot(
                     x_positions,
                     y_intensities,
@@ -8738,7 +9106,8 @@ class SpectrumVisualizationPopup(ttk.Frame):
                     alpha=0.7,
                     linewidth=2,
                     markersize=6,
-                    label=f"m/z {group_mz:.4f}",
+                    label=f"m/z {group_mz:.4f}" + (f" ({match.name})" if match else ""),
+                    **({"color": match.color} if match else {}),
                 )
 
         # Set x-axis to show spectrum names

@@ -4,15 +4,40 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
+import re
 from typing import Any, Dict, List
+
+from .common_tags import DEFAULT_COMMON_TAGS
 
 CONFIG_DIR_NAME = ".msmsexplorer"
 CONFIG_FILE_NAME = "config.json"
 
+DEFAULT_MASSQL_TOLERANCE: Dict[str, Any] = {"value": 0.01, "unit": "Da"}
+
+# Colors proposed for new MassQL annotations (cycled by list position)
+MASSQL_ANNOTATION_COLORS: List[str] = [
+    "#e6194b",
+    "#3cb44b",
+    "#f58231",
+    "#911eb4",
+    "#008080",
+    "#9a6324",
+    "#f032e6",
+    "#808000",
+]
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     "default_grouping_tags": [],
     "metadata_groups": [],
+    "massql_annotations": [],
+    "common_tags": copy.deepcopy(DEFAULT_COMMON_TAGS),
+    "massql_annotation_tolerance": copy.deepcopy(DEFAULT_MASSQL_TOLERANCE),
+    "show_massql_annotations": True,
+    "show_precursor_mz": True,
+    "massql_color_fragments": True,
+    "massql_show_arrows": False,
 }
 
 
@@ -69,6 +94,69 @@ def _normalise_metadata_groups(raw_groups: Any) -> List[Dict[str, Any]]:
     return normalised
 
 
+def _normalise_massql_annotations(raw_annotations: Any) -> List[Dict[str, Any]]:
+    """Normalise the MassQL annotations into name, query, color and enabled entries."""
+    if not isinstance(raw_annotations, list):
+        return []
+
+    normalised: List[Dict[str, Any]] = []
+    for index, annotation in enumerate(raw_annotations):
+        if not isinstance(annotation, dict):
+            continue
+
+        color = str(annotation.get("color", "")).strip()
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            color = MASSQL_ANNOTATION_COLORS[index % len(MASSQL_ANNOTATION_COLORS)]
+
+        normalised.append(
+            {
+                "name": str(annotation.get("name", "")).strip(),
+                "query": str(annotation.get("query", "")),
+                "color": color.lower(),
+                "enabled": bool(annotation.get("enabled", True)),
+            }
+        )
+
+    return normalised
+
+
+def _normalise_massql_tolerance(raw_tolerance: Any) -> Dict[str, Any]:
+    """Normalise the default MassQL annotation tolerance (value and Da/ppm unit)."""
+    tolerance = copy.deepcopy(DEFAULT_MASSQL_TOLERANCE)
+    if not isinstance(raw_tolerance, dict):
+        return tolerance
+
+    try:
+        value = float(raw_tolerance.get("value", tolerance["value"]))
+    except (TypeError, ValueError):
+        value = tolerance["value"]
+    if math.isfinite(value) and value >= 0:
+        tolerance["value"] = value
+
+    unit = raw_tolerance.get("unit")
+    if unit in ("Da", "ppm"):
+        tolerance["unit"] = unit
+    return tolerance
+
+
+def _normalise_common_tags(raw_tags: Any) -> Dict[str, List[str]]:
+    """Normalise the common tag keys; missing tags use their default keys."""
+    raw = raw_tags if isinstance(raw_tags, dict) else {}
+    normalised: Dict[str, List[str]] = {}
+    for tag, default in DEFAULT_COMMON_TAGS.items():
+        keys = raw.get(tag)
+        if not isinstance(keys, list):
+            normalised[tag] = list(default)
+            continue
+        cleaned: List[str] = []
+        for key in keys:
+            text = str(key).strip()
+            if text and text not in cleaned:
+                cleaned.append(text)
+        normalised[tag] = cleaned
+    return normalised
+
+
 def _normalise_config(config: Dict[str, Any]) -> Dict[str, Any]:
     """Ensure required structure and value types for the configuration."""
     normalised = copy.deepcopy(DEFAULT_CONFIG)
@@ -79,6 +167,21 @@ def _normalise_config(config: Dict[str, Any]) -> Dict[str, Any]:
     )
     normalised["metadata_groups"] = _normalise_metadata_groups(
         normalised.get("metadata_groups")
+    )
+    normalised["common_tags"] = _normalise_common_tags(normalised.get("common_tags"))
+    normalised["massql_annotations"] = _normalise_massql_annotations(
+        normalised.get("massql_annotations")
+    )
+    normalised["massql_annotation_tolerance"] = _normalise_massql_tolerance(
+        normalised.get("massql_annotation_tolerance")
+    )
+    normalised["show_precursor_mz"] = bool(normalised.get("show_precursor_mz", True))
+    normalised["massql_color_fragments"] = bool(
+        normalised.get("massql_color_fragments", True)
+    )
+    normalised["massql_show_arrows"] = bool(normalised.get("massql_show_arrows", False))
+    normalised["show_massql_annotations"] = bool(
+        normalised.get("show_massql_annotations", True)
     )
 
     return normalised

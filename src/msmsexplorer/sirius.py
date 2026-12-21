@@ -27,6 +27,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .common_tags import (
+    TAG_ADDUCT,
+    TAG_ION_MODE,
+    TAG_PRECURSOR_MZ,
+    find_common_value,
+)
 from .config import CONFIG_DIR_NAME
 from .mgf_parser import Spectrum
 
@@ -60,23 +66,7 @@ SIRIUS_FIELDS = (
 
 ProgressCallback = Callable[[float, str], None]
 
-_PRECURSOR_MZ_KEYS = (
-    "PEPMASS",
-    "PRECURSOR_MZ",
-    "PRECURSORMZ",
-    "PRECURSOR_M/Z",
-    "PRECURSOR MZ",
-)
 _CHARGE_KEYS = ("CHARGE",)
-_ION_MODE_KEYS = ("IONMODE", "ION_MODE", "ION MODE", "POLARITY")
-_ADDUCT_KEYS = (
-    "ADDUCT",
-    "PRECURSOR_TYPE",
-    "PRECURSORTYPE",
-    "PRECURSOR_ADDUCT",
-    "ION_TYPE",
-    "IONTYPE",
-)
 _ADDUCT_PATTERN = re.compile(r"^\[\d*M(?:[+-]\d*[A-Za-z][A-Za-z0-9]*)*\]\d*[+-]$")
 
 
@@ -360,7 +350,7 @@ def extract_precursor(
     Returns:
         Optional[PrecursorInfo]: The precursor, or None if no usable precursor m/z exists.
     """
-    mz_text = _find_value(spectrum, _PRECURSOR_MZ_KEYS)
+    mz_text = find_common_value(spectrum, TAG_PRECURSOR_MZ)
     if mz_text is None:
         return None
     try:
@@ -371,7 +361,7 @@ def extract_precursor(
         return None
 
     adduct = None
-    adduct_text = _find_value(spectrum, _ADDUCT_KEYS)
+    adduct_text = find_common_value(spectrum, TAG_ADDUCT)
     if adduct_text:
         candidate = re.sub(r"\s+", "", adduct_text)
         if _ADDUCT_PATTERN.match(candidate):
@@ -385,7 +375,7 @@ def extract_precursor(
         elif "+" in charge_text:
             polarity = "+"
     if polarity is None:
-        mode_text = _find_value(spectrum, _ION_MODE_KEYS)
+        mode_text = find_common_value(spectrum, TAG_ION_MODE)
         if mode_text:
             polarity = _polarity_from_text(mode_text)
     if polarity is None and adduct:
