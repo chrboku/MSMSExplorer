@@ -3,6 +3,7 @@ GUI components for the MGF Explorer application.
 """
 
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import ttk, filedialog, messagebox
 import numpy as np
 import matplotlib.pyplot as plt
@@ -14,6 +15,14 @@ import re
 import threading
 import time
 from .mgf_parser import MGFParser, Spectrum
+from .massql import (
+    DOCUMENTATION as MASSQL_DOCUMENTATION,
+    EXAMPLES as MASSQL_EXAMPLES,
+    MassQLError,
+    MassQLQuery,
+    Tolerance,
+    highlight_spans,
+)
 
 # Natural sorting for spectrum names
 try:
@@ -120,14 +129,32 @@ class ToolTip:
 class SpectrumTreeView(ttk.Frame):
     """Tree view component for displaying spectra list with tag-based grouping."""
 
-    # Help shown in the filter popup and as tooltip on the filter description
+    # Help shown in the filter popup
     FILTER_HELP_TEXT = (
         "Any field: text found in any metadata value or the spectrum ID\n"
         "Key / value: the key is matched exactly, the value as text\n"
         "Key / regex: the key is matched exactly, the value as regular expression\n"
         "All matching is case-insensitive. Empty fields are ignored; "
-        "filled fields are combined with AND."
+        "filled fields are combined with AND.\n"
+        "MassQL tab: query peaks, neutral losses and intensities; "
+        "combined with the simple filter using AND."
     )
+
+    # Text styles of the MassQL syntax highlighting per token category
+    MASSQL_STYLES = {
+        "keyword": {"foreground": "#0033b3", "bold": True},
+        "datatype": {"foreground": "#7a3e9d"},
+        "condition": {"foreground": "#871094", "bold": True},
+        "qualifier": {"foreground": "#00627a"},
+        "function": {"foreground": "#00627a", "bold": True},
+        "variable": {"foreground": "#c7254e", "bold": True},
+        "number": {"foreground": "#1750eb"},
+        "comment": {"foreground": "#8c8c8c"},
+        "bracket": {"foreground": "#b35900", "bold": True},
+        "operator": {"foreground": "#555555"},
+        "unknown": {"foreground": "#000000"},
+    }
+    MASSQL_PROGRESS_STEP = 200
 
     # Layout of the grouping tag slots drawn on the main page
     TAG_SLOT_HEIGHT = 24
@@ -155,6 +182,18 @@ class SpectrumTreeView(ttk.Frame):
         self._suspend_filter_trace = False
         for var in self._filter_vars():
             var.trace_add("write", self._on_filter_var_changed)
+
+        # MassQL filter: editor text and tolerance survive closing the popup;
+        # the query is only applied when the user presses Apply
+        self.massql_text = ""
+        self.massql_tolerance_var = tk.StringVar(value="0.01")
+        self.massql_tolerance_unit_var = tk.StringVar(value="Da")
+        self._applied_massql: Optional[MassQLQuery] = None
+        self._applied_massql_tolerance: Optional[Tolerance] = None
+        # Match results of the applied query: id(spectrum) -> (spectrum, matches)
+        self._massql_results: Dict[int, Tuple[Any, bool]] = {}
+        self._massql_editor: Optional[tk.Text] = None
+        self._massql_status: Optional[ttk.Label] = None
 
         # Currently open grouping/filter popup and the widget that opened it
         self._active_popup: Optional[tk.Toplevel] = None
@@ -205,7 +244,6 @@ class SpectrumTreeView(ttk.Frame):
         )
         self.filter_label.pack(fill="x")
         self.filter_label.bind("<Button-1>", self._on_filter_clicked)
-        self.filter_tooltip = ToolTip(self.filter_label, self.FILTER_HELP_TEXT)
         self._update_filter_description()
 
         # Tree view frame
@@ -255,6 +293,10 @@ class SpectrumTreeView(ttk.Frame):
         self._close_popup()
 
         popup = tk.Toplevel(self)
+        # Build and position the popup while hidden; showing it afterwards puts it on
+        # top. Otherwise Windows may stack a new overrideredirect window behind the
+        # main window and the popup only appears after a second click.
+        popup.withdraw()
         popup.overrideredirect(True)
         popup.transient(self.winfo_toplevel())
         popup.configure(background=self.POPUP_BORDER_COLOR)
@@ -269,8 +311,11 @@ class SpectrumTreeView(ttk.Frame):
         x = anchor.winfo_rootx()
         y = anchor.winfo_rooty() + anchor.winfo_height()
         # Set size and position in one call so the popup opens next to the anchor
-        # Note: lift() on an overrideredirect window resets its position on some Tk builds
         popup.geometry(f"{width}x{height}+{x}+{y}")
+        popup.deiconify()
+        popup.lift()
+        # lift() on an overrideredirect window resets its position on some Tk builds
+        popup.geometry(f"+{x}+{y}")
         popup.focus_force()
 
         self._active_popup = popup
@@ -286,6 +331,8 @@ class SpectrumTreeView(ttk.Frame):
         self._popup_suggestions = None
         self._key_suggestions = None
         self._key_suggestion_target = None
+        self._massql_editor = None
+        self._massql_status = None
         if popup is not None and popup.winfo_exists():
             popup.destroy()
 
@@ -331,7 +378,7 @@ class SpectrumTreeView(ttk.Frame):
         )
 
     def _build_filter_popup(self, popup: ttk.Frame):
-        """Build the filter editor popup with the simple filter tab."""
+        """Build the filter editor popup with the simple and the MassQL filter tabs."""
         notebook = ttk.Notebook(popup, padding=10)
         notebook.pack(fill="both", expand=True)
 
@@ -385,6 +432,361 @@ class SpectrumTreeView(ttk.Frame):
             row=10, column=0, columnspan=2, sticky="w", pady=(10, 0)
         )
         first_entry.focus_set()
+
+        self._build_massql_tab(notebook)
+
+    def _build_massql_tab(self, notebook: ttk.Notebook):
+        """Build the MassQL tab: query editor, examples, tolerance, actions and reference.
+
+        Args:
+            notebook (ttk.Notebook): Notebook of the filter popup.
+        """
+        tab = ttk.Frame(notebook, padding=10)
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(6, weight=1)
+        notebook.add(tab, text="MassQL")
+
+        ttk.Label(
+            tab,
+            text="MassQL query (Ctrl+Enter to apply)",
+            font=("TkDefaultFont", 9, "bold"),
+        ).grid(row=0, column=0, sticky="w")
+
+        editor_frame = ttk.Frame(tab)
+        editor_frame.grid(row=1, column=0, sticky="nsew", pady=(4, 4))
+        editor_frame.columnconfigure(0, weight=1)
+        editor = tk.Text(
+            editor_frame,
+            height=6,
+            width=80,
+            wrap="word",
+            undo=True,
+            font="TkFixedFont",
+        )
+        editor_scrollbar = ttk.Scrollbar(
+            editor_frame, orient="vertical", command=editor.yview
+        )
+        editor.configure(yscrollcommand=editor_scrollbar.set)
+        editor.grid(row=0, column=0, sticky="nsew")
+        editor_scrollbar.grid(row=0, column=1, sticky="ns")
+        self._configure_massql_tags(editor)
+        editor.insert("1.0", self.massql_text)
+        editor.edit_reset()
+        editor.bind("<KeyRelease>", lambda _event: self._on_massql_edited())
+        editor.bind("<Control-Return>", self._on_massql_apply_shortcut)
+        self._massql_editor = editor
+
+        options = ttk.Frame(tab)
+        options.grid(row=2, column=0, sticky="ew", pady=(0, 4))
+        ttk.Label(options, text="Example").pack(side="left", padx=(0, 4))
+        example_box = ttk.Combobox(
+            options,
+            values=[name for name, _query in MASSQL_EXAMPLES],
+            state="readonly",
+            width=42,
+        )
+        example_box.set("Insert an example...")
+        example_box.pack(side="left")
+        example_box.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self._insert_massql_example(example_box),
+        )
+        ttk.Combobox(
+            options,
+            textvariable=self.massql_tolerance_unit_var,
+            values=("Da", "ppm"),
+            state="readonly",
+            width=5,
+        ).pack(side="right")
+        ttk.Entry(options, textvariable=self.massql_tolerance_var, width=8).pack(
+            side="right", padx=(4, 4)
+        )
+        ttk.Label(options, text="Default tolerance").pack(side="right")
+
+        buttons = ttk.Frame(tab)
+        buttons.grid(row=3, column=0, sticky="ew")
+        ttk.Button(buttons, text="Apply", command=self._apply_massql).pack(side="left")
+        ttk.Button(buttons, text="Check syntax", command=self._validate_massql).pack(
+            side="left", padx=(6, 0)
+        )
+        ttk.Button(
+            buttons, text="Remove MassQL filter", command=self._remove_massql
+        ).pack(side="left", padx=(6, 0))
+
+        self._massql_status = ttk.Label(tab, text="", wraplength=560, justify="left")
+        self._massql_status.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+
+        ttk.Label(tab, text="Reference", font=("TkDefaultFont", 9, "bold")).grid(
+            row=5, column=0, sticky="w", pady=(8, 0)
+        )
+        reference_frame = ttk.Frame(tab)
+        reference_frame.grid(row=6, column=0, sticky="nsew", pady=(4, 0))
+        reference_frame.columnconfigure(0, weight=1)
+        reference = tk.Text(
+            reference_frame,
+            height=14,
+            width=80,
+            wrap="none",
+            font="TkFixedFont",
+            background=ttk.Style(tab).lookup("TFrame", "background") or "#f0f0f0",
+        )
+        reference_scrollbar = ttk.Scrollbar(
+            reference_frame, orient="vertical", command=reference.yview
+        )
+        reference.configure(yscrollcommand=reference_scrollbar.set)
+        reference.grid(row=0, column=0, sticky="nsew")
+        reference_scrollbar.grid(row=0, column=1, sticky="ns")
+        reference.insert("1.0", MASSQL_DOCUMENTATION)
+        reference.tag_configure("heading", font=("TkFixedFont", 9, "bold"))
+        for line_number, line in enumerate(MASSQL_DOCUMENTATION.splitlines(), 1):
+            if line and line == line.upper() and not line.startswith(" "):
+                reference.tag_add("heading", f"{line_number}.0", f"{line_number}.end")
+        reference.configure(state="disabled")
+
+        self._on_massql_edited()
+        if self._applied_massql is not None:
+            self._show_massql_applied_status()
+
+    def _configure_massql_tags(self, editor: tk.Text):
+        """Create the syntax highlighting and error tags of the MassQL editor."""
+        base_font = tkfont.nametofont("TkFixedFont")
+        bold_font = base_font.copy()
+        bold_font.configure(weight="bold")
+        # Keep a reference so the font is not garbage collected with the method
+        editor.bold_font = bold_font
+        for category, style in self.MASSQL_STYLES.items():
+            options = {"foreground": style["foreground"]}
+            if style.get("bold"):
+                options["font"] = bold_font
+            editor.tag_configure(category, **options)
+        editor.tag_configure("error", background="#ffd6d6", underline=True)
+        editor.tag_raise("error")
+
+    def _massql_editor_text(self) -> str:
+        """Return the editor content, or the stored text if the editor is not open."""
+        if self._massql_editor is not None and self._massql_editor.winfo_exists():
+            return self._massql_editor.get("1.0", "end-1c")
+        return self.massql_text
+
+    def _on_massql_edited(self):
+        """Store the query text, refresh the highlighting and check the syntax."""
+        editor = self._massql_editor
+        if editor is None:
+            return
+        self.massql_text = self._massql_editor_text()
+        for category in list(self.MASSQL_STYLES) + ["error"]:
+            editor.tag_remove(category, "1.0", "end")
+        for category, start, end in highlight_spans(self.massql_text):
+            editor.tag_add(category, f"1.0+{start}c", f"1.0+{end}c")
+        self._validate_massql(quiet=True)
+
+    def _on_massql_apply_shortcut(self, _event=None):
+        """Apply the MassQL query from the keyboard without inserting a newline."""
+        self._apply_massql()
+        return "break"
+
+    def _insert_massql_example(self, example_box: ttk.Combobox):
+        """Replace the editor content with the selected example query."""
+        index = example_box.current()
+        if index < 0 or self._massql_editor is None:
+            return
+        self._massql_editor.delete("1.0", "end")
+        self._massql_editor.insert("1.0", MASSQL_EXAMPLES[index][1])
+        example_box.set("Insert an example...")
+        self._massql_editor.focus_set()
+        self._on_massql_edited()
+
+    def _set_massql_status(self, text: str, color: str = "black"):
+        """Show a message below the MassQL editor, if the popup is open."""
+        if self._massql_status is not None and self._massql_status.winfo_exists():
+            self._massql_status.configure(text=text, foreground=color)
+
+    def _mark_massql_error(self, position: Optional[int]):
+        """Highlight the word at the error position in the editor."""
+        editor = self._massql_editor
+        if editor is None or position is None:
+            return
+        text = self.massql_text
+        position = min(max(position, 0), len(text))
+        match = re.compile(r"[A-Za-z0-9_.]+|\S").match(text, position)
+        end = match.end() if match else position
+        if end == position:
+            # Error at the end of the query: mark the last character
+            position, end = max(position - 1, 0), max(position, 1)
+        editor.tag_add("error", f"1.0+{position}c", f"1.0+{end}c")
+
+    def _read_massql_tolerance(self) -> Tolerance:
+        """Read the default tolerance fields.
+
+        Returns:
+            Tolerance: Default tolerance for conditions without a tolerance qualifier.
+
+        Raises:
+            ValueError: If the tolerance is not a non-negative number.
+        """
+        text = self.massql_tolerance_var.get().strip().replace(",", ".")
+        try:
+            value = float(text)
+        except ValueError:
+            raise ValueError(
+                f"Default tolerance '{text}' is not a number, e.g. 0.01"
+            ) from None
+        return Tolerance(value, self.massql_tolerance_unit_var.get())
+
+    def _parse_massql(self, quiet: bool = False) -> Optional[MassQLQuery]:
+        """Parse the editor content and report errors in the status line.
+
+        Args:
+            quiet (bool): Do not report a valid query (used while typing).
+
+        Returns:
+            Optional[MassQLQuery]: The parsed query, or None if it is empty or invalid.
+        """
+        text = self._massql_editor_text()
+        if not text.strip():
+            self._set_massql_status(
+                "Enter a query or choose an example. See the reference below.", "gray"
+            )
+            return None
+        try:
+            query = MassQLQuery(text)
+        except MassQLError as error:
+            self._mark_massql_error(error.position)
+            location = ""
+            if error.position is not None:
+                line = text.count("\n", 0, error.position) + 1
+                column = error.position - (text.rfind("\n", 0, error.position) + 1)
+                location = f" (line {line}, column {column + 1})"
+            self._set_massql_status(f"Syntax error{location}: {error}", "#b00020")
+            return None
+        if not quiet:
+            self._set_massql_status("The query is valid.", "#1a7f37")
+        return query
+
+    def _validate_massql(self, quiet: bool = False):
+        """Check the syntax of the query in the editor.
+
+        Args:
+            quiet (bool): Only report errors, not a valid query.
+        """
+        if self._parse_massql(quiet=quiet) is not None and quiet:
+            self._set_massql_status(
+                "Query is valid - press Apply to filter the spectra.", "#1a7f37"
+            )
+
+    def _apply_massql(self):
+        """Evaluate the query on all spectra and show only the matching ones."""
+        self.massql_text = self._massql_editor_text()
+        if not self.massql_text.strip():
+            self._remove_massql()
+            return
+        query = self._parse_massql()
+        if query is None:
+            return
+        try:
+            tolerance = self._read_massql_tolerance()
+        except ValueError as error:
+            self._set_massql_status(str(error), "#b00020")
+            return
+
+        results = self._evaluate_massql(query, tolerance)
+        if results is None:
+            return
+        self._applied_massql = query
+        self._applied_massql_tolerance = tolerance
+        self._massql_results = results
+        self._update_filter_description()
+        self._populate_tree()
+        self._show_massql_applied_status()
+
+    def _show_massql_applied_status(self):
+        """Report how many spectra match the applied MassQL query."""
+        spectra = self.parser.spectra if self.parser else []
+        matching = sum(
+            1 for spectrum in spectra if self._spectrum_matches_massql(spectrum)
+        )
+        self._set_massql_status(
+            f"MassQL filter applied: {matching} of {len(spectra)} spectra match.",
+            "#1a7f37",
+        )
+
+    def _evaluate_massql(
+        self, query: MassQLQuery, tolerance: Tolerance
+    ) -> Optional[Dict[int, Tuple[Any, bool]]]:
+        """Match all loaded spectra against the query, reporting progress.
+
+        Args:
+            query (MassQLQuery): Parsed query.
+            tolerance (Tolerance): Default m/z tolerance.
+
+        Returns:
+            Optional[Dict[int, Tuple[Any, bool]]]: id(spectrum) -> (spectrum, matches),
+            or None if the evaluation failed.
+        """
+        spectra = self.parser.spectra if self.parser else []
+        results: Dict[int, Tuple[Any, bool]] = {}
+        popup = self._active_popup
+        if popup is not None:
+            popup.configure(cursor="watch")
+        try:
+            for index, spectrum in enumerate(spectra):
+                if index % self.MASSQL_PROGRESS_STEP == 0 and len(spectra) > (
+                    self.MASSQL_PROGRESS_STEP
+                ):
+                    self._set_massql_status(
+                        f"Filtering spectra... {index} of {len(spectra)}"
+                        f" ({100 * index // len(spectra)} %)",
+                        "gray",
+                    )
+                    self.update_idletasks()
+                results[id(spectrum)] = (spectrum, query.matches(spectrum, tolerance))
+        except Exception as error:
+            self._set_massql_status(
+                f"The query could not be evaluated for spectrum "
+                f"{spectrum.spectrum_id}: {error}",
+                "#b00020",
+            )
+            return None
+        finally:
+            if popup is not None and popup.winfo_exists():
+                popup.configure(cursor="")
+        return results
+
+    def _clear_massql_state(self) -> bool:
+        """Forget the applied MassQL query.
+
+        Returns:
+            bool: True if a query was applied before.
+        """
+        was_applied = self._applied_massql is not None
+        self._applied_massql = None
+        self._applied_massql_tolerance = None
+        self._massql_results = {}
+        return was_applied
+
+    def _remove_massql(self):
+        """Remove the applied MassQL filter but keep the query text for later edits."""
+        if self._clear_massql_state():
+            self._update_filter_description()
+            self._populate_tree()
+        self._set_massql_status("MassQL filter removed - all spectra are considered.")
+
+    def _spectrum_matches_massql(self, spectrum) -> bool:
+        """Check a spectrum against the applied MassQL query (True if none is applied)."""
+        if self._applied_massql is None:
+            return True
+        cached = self._massql_results.get(id(spectrum))
+        if cached is not None and cached[0] is spectrum:
+            return cached[1]
+        # Spectra added after Apply (e.g. averaged spectra) are evaluated on demand
+        try:
+            matches = self._applied_massql.matches(
+                spectrum, self._applied_massql_tolerance
+            )
+        except Exception:
+            matches = False
+        self._massql_results[id(spectrum)] = (spectrum, matches)
+        return matches
 
     def _on_key_field_release(self, event, entry: ttk.Entry, var: tk.StringVar):
         """Refresh key suggestions after typing, ignoring pure navigation keys."""
@@ -637,7 +1039,7 @@ class SpectrumTreeView(ttk.Frame):
     def has_filter(self) -> bool:
         """Return True if any filter condition is currently applied."""
         any_text, key_value, key_regex = self._applied_filter
-        return bool(any_text or key_value[0] or key_regex[0])
+        return bool(any_text or key_value[0] or key_regex[0] or self._applied_massql)
 
     def _update_filter_description(self):
         """Show the current filter as text on the main page."""
@@ -652,6 +1054,9 @@ class SpectrumTreeView(ttk.Frame):
                 parts.append(f'{key_value[0]} contains "{key_value[1]}"')
             if key_regex[0]:
                 parts.append(f"{key_regex[0]} matches /{key_regex[1]}/")
+            if self._applied_massql is not None:
+                query = " ".join(self._applied_massql.text.split())
+                parts.append(f"MassQL [{query}]")
             description = "Filter: " + " AND ".join(parts)
             if len(description) > 120:
                 description = description[:117] + "..."
@@ -680,8 +1085,16 @@ class SpectrumTreeView(ttk.Frame):
         self._apply_filter()
 
     def clear_filter(self):
-        """Remove all filter conditions."""
+        """Remove all filter conditions, including the MassQL query."""
+        self.massql_text = ""
+        if self._massql_editor is not None and self._massql_editor.winfo_exists():
+            self._massql_editor.delete("1.0", "end")
+            self._on_massql_edited()
+        massql_was_applied = self._clear_massql_state()
         self._set_filter_fields()
+        if massql_was_applied:
+            self._update_filter_description()
+            self._populate_tree()
 
     def set_key_value_filter(self, key: str, value: str):
         """Replace the current filter with a single key/value filter."""
@@ -715,7 +1128,7 @@ class SpectrumTreeView(ttk.Frame):
             return False
         if regex_key and not self._matches_key_regex(spectrum, regex_key, pattern):
             return False
-        return True
+        return self._spectrum_matches_massql(spectrum)
 
     @staticmethod
     def _matches_any_field(spectrum, text: str) -> bool:
@@ -2757,9 +3170,15 @@ class SpectrumVisualization(ttk.Frame):
     """Component for visualizing spectra as stick charts."""
 
     INTENSITY_TRANSFORMS = ("linear", "sqrt", "log2")
+    Y_SCALE_INTENSITY = "Intensity"
+    Y_SCALE_RELATIVE_MAX = "Relative to maximum"
+    Y_SCALE_RELATIVE_SUM = "Relative to sum"
+    Y_SCALE_MODES = (Y_SCALE_INTENSITY, Y_SCALE_RELATIVE_MAX, Y_SCALE_RELATIVE_SUM)
     HOVER_PIXEL_TOLERANCE = (
         20  # Max distance (px) between cursor and a fragment stick end
     )
+    CTRL_STATE_MASK = 0x0004  # Tk event state bit of the Control key
+    ZOOM_SENSITIVITY = 0.01  # Zoom exponent per pixel dragged with CTRL + right button
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -2779,6 +3198,8 @@ class SpectrumVisualization(ttk.Frame):
         )  # Number of top fragments to show
         self.naming_scheme = "Numbered"  # Current spectrum naming scheme
         self.intensity_transform = tk.StringVar(value="linear")
+        self.y_scale = tk.StringVar(value=self.Y_SCALE_INTENSITY)
+        self._nav_drag: Optional[Dict[str, Any]] = None  # Active CTRL pan/zoom gesture
         self._settings_dialog: Optional[tk.Toplevel] = None
         self._settings_open_event_time: Optional[int] = None
         self._right_press_pos: Optional[tuple] = None
@@ -2807,12 +3228,18 @@ class SpectrumVisualization(ttk.Frame):
         self.figure = Figure(figsize=(8, 6), dpi=100)
         self.canvas = FigureCanvasTkAgg(self.figure, self)
         self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=5, pady=(5, 0))
-        self.canvas.get_tk_widget().bind("<ButtonPress-3>", self._on_right_press)
-        self.canvas.get_tk_widget().bind("<ButtonRelease-3>", self._on_right_release)
+        # add="+" keeps matplotlib's own right-button handling (toolbar pan/zoom) bound
+        self.canvas.get_tk_widget().bind(
+            "<ButtonPress-3>", self._on_right_press, add="+"
+        )
+        self.canvas.get_tk_widget().bind(
+            "<ButtonRelease-3>", self._on_right_release, add="+"
+        )
         # Clicks anywhere in the main window close the settings popup
         self.winfo_toplevel().bind("<Button>", self._on_outside_click, add="+")
         self.canvas.mpl_connect("motion_notify_event", self._on_canvas_motion)
         self.canvas.mpl_connect("button_press_event", self._on_canvas_press)
+        self.canvas.mpl_connect("button_release_event", self._on_canvas_release)
 
         # The navigation toolbar is never packed: it only provides the zoom/pan
         # machinery, which is driven from the right-click popup
@@ -2858,8 +3285,19 @@ class SpectrumVisualization(ttk.Frame):
         frame = ttk.Frame(popup, padding=10, relief="solid", borderwidth=1)
         frame.pack(fill="both", expand=True)
 
+        ttk.Label(frame, text="Y-axis scale:").grid(row=0, column=0, sticky="w", pady=2)
+        scale_combo = ttk.Combobox(
+            frame,
+            state="readonly",
+            values=self.Y_SCALE_MODES,
+            textvariable=self.y_scale,
+            width=20,
+        )
+        scale_combo.grid(row=0, column=1, sticky="w", pady=2)
+        scale_combo.bind("<<ComboboxSelected>>", self._on_y_scale_change)
+
         ttk.Label(frame, text="Intensity transform:").grid(
-            row=0, column=0, sticky="w", pady=2
+            row=1, column=0, sticky="w", pady=2
         )
         transform_combo = ttk.Combobox(
             frame,
@@ -2868,7 +3306,7 @@ class SpectrumVisualization(ttk.Frame):
             textvariable=self.intensity_transform,
             width=10,
         )
-        transform_combo.grid(row=0, column=1, sticky="w", pady=2)
+        transform_combo.grid(row=1, column=1, sticky="w", pady=2)
         transform_combo.bind(
             "<<ComboboxSelected>>", self._on_intensity_transform_change
         )
@@ -2878,10 +3316,10 @@ class SpectrumVisualization(ttk.Frame):
             text="Show Combined Plot",
             variable=self.show_combined_plot,
             command=self._plot_spectra,
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=2)
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=2)
 
         ttk.Label(frame, text="PPM tolerance:").grid(
-            row=2, column=0, sticky="w", pady=2
+            row=3, column=0, sticky="w", pady=2
         )
         ppm_spinbox = ttk.Spinbox(
             frame,
@@ -2892,11 +3330,11 @@ class SpectrumVisualization(ttk.Frame):
             textvariable=self.ppm_tolerance,
             command=self._on_ppm_change,
         )
-        ppm_spinbox.grid(row=2, column=1, sticky="w", pady=2)
+        ppm_spinbox.grid(row=3, column=1, sticky="w", pady=2)
         ppm_spinbox.bind("<KeyRelease>", self._on_ppm_change)
 
         ttk.Label(frame, text="Top fragments:").grid(
-            row=3, column=0, sticky="w", pady=2
+            row=4, column=0, sticky="w", pady=2
         )
         fragments_spinbox = ttk.Spinbox(
             frame,
@@ -2907,7 +3345,7 @@ class SpectrumVisualization(ttk.Frame):
             textvariable=self.top_fragments_count,
             command=self._on_fragments_count_change,
         )
-        fragments_spinbox.grid(row=3, column=1, sticky="w", pady=2)
+        fragments_spinbox.grid(row=4, column=1, sticky="w", pady=2)
         fragments_spinbox.bind("<KeyRelease>", self._on_fragments_count_change)
 
         def create_popup_window():
@@ -2915,17 +3353,17 @@ class SpectrumVisualization(ttk.Frame):
             self._create_popup_window()
 
         ttk.Button(frame, text="Create Popup", command=create_popup_window).grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=(10, 0)
+            row=5, column=0, columnspan=2, sticky="w", pady=(10, 0)
         )
 
         ttk.Separator(frame, orient="horizontal").grid(
-            row=5, column=0, columnspan=2, sticky="ew", pady=(10, 5)
+            row=6, column=0, columnspan=2, sticky="ew", pady=(10, 5)
         )
         ttk.Label(frame, text="Plot navigation:").grid(
-            row=6, column=0, columnspan=2, sticky="w"
+            row=7, column=0, columnspan=2, sticky="w"
         )
         self._create_navigation_controls(frame).grid(
-            row=7, column=0, columnspan=2, sticky="w", pady=(2, 0)
+            row=8, column=0, columnspan=2, sticky="w", pady=(2, 0)
         )
 
         popup.update_idletasks()
@@ -3041,21 +3479,44 @@ class SpectrumVisualization(ttk.Frame):
         """Replot the spectra using the newly selected intensity transform."""
         self._plot_spectra()
 
+    def _on_y_scale_change(self, event=None):
+        """Replot the spectra using the newly selected y-axis scale."""
+        self._plot_spectra()
+
     def _transform_intensities(self, intensities: np.ndarray) -> np.ndarray:
-        """Apply the selected intensity transform to raw intensity values.
+        """Apply the selected y-axis scale, then the intensity transform.
+
+        The relative scales are computed on the raw intensities, before the
+        sqrt/log2 transform is applied.
 
         Args:
-            intensities: Raw intensity values.
+            intensities: Raw intensity values of one spectrum.
 
         Returns:
-            Transformed values. "log2" uses log2(1 + I) so zero intensities stay at the baseline.
+            Scaled values. "log2" uses log2(1 + I) so zero intensities stay at the baseline.
         """
+        values = np.asarray(intensities, dtype=float)
+        scale = self.y_scale.get()
+        if values.size:
+            if scale == self.Y_SCALE_RELATIVE_MAX:
+                peak = values.max()
+                if peak > 0:
+                    values = values / peak
+            elif scale == self.Y_SCALE_RELATIVE_SUM:
+                total = values.sum()
+                if total > 0:
+                    values = values / total
+
         mode = self.intensity_transform.get()
         if mode == "sqrt":
-            return np.sqrt(np.clip(intensities, 0, None))
+            return np.sqrt(np.clip(values, 0, None))
         if mode == "log2":
-            return np.log2(1.0 + np.clip(intensities, 0, None))
-        return intensities
+            return np.log2(1.0 + np.clip(values, 0, None))
+        return values
+
+    def _y_axis_label(self) -> str:
+        """Return the y-axis label for the current y-axis scale and intensity transform."""
+        return f"{self.y_scale.get()} ({self.intensity_transform.get()})"
 
     def _find_ion_at_event(self, event):
         """Find the fragment stick closest to the cursor.
@@ -3128,6 +3589,10 @@ class SpectrumVisualization(ttk.Frame):
 
     def _on_canvas_motion(self, event):
         """Show the m/z value of the fragment under the cursor."""
+        if self._nav_drag is not None:
+            self._update_ctrl_navigation(event)
+            return
+
         if self.toolbar.mode:  # Zoom/pan active
             return
 
@@ -3152,7 +3617,16 @@ class SpectrumVisualization(ttk.Frame):
         self.canvas.draw_idle()
 
     def _on_canvas_press(self, event):
-        """Pin the m/z annotation of the fragment under the cursor on left click."""
+        """Start a CTRL pan/zoom, or pin the m/z annotation on left click."""
+        if (
+            event.button in (1, 3)
+            and event.inaxes is not None
+            and not self.toolbar.mode
+            and self._is_ctrl_pressed(event)
+        ):
+            self._start_ctrl_navigation(event)
+            return
+
         if event.button != 1 or self.toolbar.mode:
             return
         if self._settings_dialog is not None:
@@ -3178,6 +3652,67 @@ class SpectrumVisualization(ttk.Frame):
             pinned=True,
         )
         self.canvas.draw_idle()
+
+    def _is_ctrl_pressed(self, event) -> bool:
+        """Return True if the Control key was held when the mouse event occurred."""
+        gui_event = getattr(event, "guiEvent", None)
+        return bool(getattr(gui_event, "state", 0) & self.CTRL_STATE_MASK)
+
+    def _start_ctrl_navigation(self, event):
+        """Start a CTRL+drag gesture: left button pans, right button zooms.
+
+        Args:
+            event: Matplotlib button press event located inside an axes.
+        """
+        ax = event.inaxes
+        self._nav_drag = {
+            "button": event.button,
+            "ax": ax,
+            "start": (event.x, event.y),
+            "anchor": ax.transData.inverted().transform((event.x, event.y)),
+            "xlim": ax.get_xlim(),
+            "ylim": ax.get_ylim(),
+        }
+
+    def _update_ctrl_navigation(self, event):
+        """Pan or zoom the axes according to the mouse movement since the press.
+
+        Args:
+            event: Matplotlib motion event received during the gesture.
+        """
+        drag = self._nav_drag
+        ax = drag["ax"]
+        dx = event.x - drag["start"][0]
+        dy = event.y - drag["start"][1]
+        (x0, x1), (y0, y1) = drag["xlim"], drag["ylim"]
+
+        if drag["button"] == 1:
+            # Shift the limits by the dragged distance, converted to data units
+            shift_x = dx * (x1 - x0) / ax.bbox.width
+            shift_y = dy * (y1 - y0) / ax.bbox.height
+            ax.set_xlim(x0 - shift_x, x1 - shift_x)
+            ax.set_ylim(y0 - shift_y, y1 - shift_y)
+        else:
+            # Horizontal drag zooms the x-axis (right = in, left = out) and vertical
+            # drag zooms the y-axis (up = in, down = out). Each axis keeps the press
+            # point fixed.
+            factor_x = np.exp(-dx * self.ZOOM_SENSITIVITY)
+            factor_y = np.exp(-dy * self.ZOOM_SENSITIVITY)
+            anchor_x, anchor_y = drag["anchor"]
+            ax.set_xlim(
+                anchor_x + (x0 - anchor_x) * factor_x,
+                anchor_x + (x1 - anchor_x) * factor_x,
+            )
+            ax.set_ylim(
+                anchor_y + (y0 - anchor_y) * factor_y,
+                anchor_y + (y1 - anchor_y) * factor_y,
+            )
+        self.canvas.draw_idle()
+
+    def _on_canvas_release(self, event):
+        """End a CTRL+drag pan/zoom gesture when its mouse button is released."""
+        if self._nav_drag is not None and event.button == self._nav_drag["button"]:
+            self._nav_drag = None
 
     def set_naming_scheme(self, naming_scheme: str):
         """Set the spectrum naming scheme."""
@@ -3611,8 +4146,7 @@ class SpectrumVisualization(ttk.Frame):
 
         # Remove title - spectrum ID will be shown in y-axis label instead
         spectrum_label = f"S {spectrum.spectrum_id}"
-        transform_name = self.intensity_transform.get()
-        ax.set_ylabel(f"{spectrum_label}\nIntensity ({transform_name})", fontsize=9)
+        ax.set_ylabel(f"{spectrum_label}\n{self._y_axis_label()}", fontsize=9)
 
         ax.grid(True, alpha=0.3)
 

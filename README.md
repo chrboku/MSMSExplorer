@@ -52,6 +52,11 @@ uv run msmsexplorer
    - Default: searches all metadata fields (e.g., `positive`)
    - `$$ key: value` - search only specific key for exact match (e.g., `$$ IONMODE: Positive`)
    - `$$$ key: regex` - search only specific key using regex (e.g., `$$$ CHARGE: ^[12]\+`)
+   - **MassQL tab**: filter by peaks with a subset of the [Mass Spec Query Language](https://mwang87.github.io/MassQueryLanguage_Documentation/),
+     e.g. `MS2PROD=91.0542:TOLERANCEPPM=10 AND NOT MS2NL=formula(H2O)`. Supports fragment presence/absence,
+     neutral losses from the precursor (`MS2NL`) and between fragments (`MS2DELTA` or variable `X`),
+     tolerances, intensity qualifiers, `AND`/`OR`/`NOT` and brackets. A reference and examples are shown in the tab;
+     press *Apply* to show only matching spectra (combined with the simple filter using AND)
 4. **Edit Metadata**:
    - View and edit metadata in the center panel
    - Rename keys or update values
@@ -84,7 +89,8 @@ uv run msmsexplorer
 - Stick chart visualization of selected spectra
 - Automatic scaling and multiple spectrum support
 - **Fragment m/z labels**: Hover over a fragment to show its m/z value; left-click to pin the label until a different spectrum selection is shown
-- **Settings popup (right-click)**: Opens a small popup at the cursor (closes when clicking anywhere outside it or pressing Escape) with the plot navigation controls (Home, Back, Forward, Pan, Zoom, Subplots, Save; the active pan/zoom mode is shown in the header), the intensity transform (`linear`, `sqrt`, or `log2`, default `linear`), Show Combined Plot, PPM tolerance (default: 20 PPM), Top N fragments (default: 15), and Create Popup
+- **Settings popup (right-click)**: Opens a small popup at the cursor (closes when clicking anywhere outside it or pressing Escape) with the Y-axis scale (`Intensity`, `Relative to maximum`, or `Relative to sum`, applied before the transform), the plot navigation controls (Home, Back, Forward, Pan, Zoom, Subplots, Save; the active pan/zoom mode is shown in the header), the intensity transform (`linear`, `sqrt`, or `log2`, default `linear`), Show Combined Plot, PPM tolerance (default: 20 PPM), Top N fragments (default: 15), and Create Popup
+- **Pan and zoom with CTRL**: Hold CTRL, then drag with the left mouse button to pan. Drag with the right mouse button to zoom around the click position: left/right zooms the x-axis and up/down zooms the y-axis (right and up zoom in, left and down zoom out)
 - **Combined Plot Mode**: 
   - Fragment matching with configurable PPM tolerance
   - Natural sorting of spectrum names on x-axis
