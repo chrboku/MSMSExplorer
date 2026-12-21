@@ -3524,6 +3524,7 @@ class SpectrumVisualization(ttk.Frame):
     )
     CTRL_STATE_MASK = 0x0004  # Tk event state bit of the Control key
     ZOOM_SENSITIVITY = 0.01  # Zoom exponent per pixel dragged with CTRL + right button
+    ALLOW_CREATE_POPUP = True  # Offer "Create Popup" in the right-click menu
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -3800,9 +3801,10 @@ class SpectrumVisualization(ttk.Frame):
             self._close_settings_dialog()
             self._create_popup_window()
 
-        ttk.Button(frame, text="Create Popup", command=create_popup_window).grid(
-            row=9, column=0, columnspan=2, sticky="w", pady=(10, 0)
-        )
+        if self.ALLOW_CREATE_POPUP:
+            ttk.Button(frame, text="Create Popup", command=create_popup_window).grid(
+                row=9, column=0, columnspan=2, sticky="w", pady=(10, 0)
+            )
 
         ttk.Separator(frame, orient="horizontal").grid(
             row=10, column=0, columnspan=2, sticky="ew", pady=(10, 5)
@@ -4638,6 +4640,7 @@ class SpectrumVisualization(ttk.Frame):
             show_massql_annotations=self.show_massql_annotations.get(),
             massql_color_fragments=self.massql_color_fragments.get(),
             massql_show_arrows=self.massql_show_arrows.get(),
+            show_precursor_mz=self.show_precursor_mz.get(),
         )
         popup.show()
 
@@ -8170,6 +8173,7 @@ class SpectrumPopupWindow:
         show_massql_annotations: bool = True,
         massql_color_fragments: bool = True,
         massql_show_arrows: bool = False,
+        show_precursor_mz: bool = True,
     ):
         self.parent = parent
         self.parser = parser
@@ -8180,6 +8184,7 @@ class SpectrumPopupWindow:
         self.show_massql_annotations = show_massql_annotations
         self.massql_color_fragments = massql_color_fragments
         self.massql_show_arrows = massql_show_arrows
+        self.show_precursor_mz = show_precursor_mz
         self.popup = None
 
     def show(self):
@@ -8218,9 +8223,12 @@ class SpectrumPopupWindow:
         self.spectrum_viz.set_massql_annotations(
             self.massql_annotations, self.massql_tolerance
         )
-        self.spectrum_viz.show_massql_annotations.set(self.show_massql_annotations)
-        self.spectrum_viz.massql_color_fragments.set(self.massql_color_fragments)
-        self.spectrum_viz.massql_show_arrows.set(self.massql_show_arrows)
+        self.spectrum_viz.set_massql_display(
+            self.show_massql_annotations,
+            self.massql_color_fragments,
+            self.massql_show_arrows,
+            self.show_precursor_mz,
+        )
         self.spectrum_viz.load_data(self.parser, self.selected_spectrum_ids)
 
         # Right side: Metadata and ion data
@@ -8698,467 +8706,14 @@ class IntensityFilterDialog:
         self.dialog.destroy()
 
 
-class SpectrumVisualizationPopup(ttk.Frame):
-    """Spectrum visualization component for popup windows (simplified version)."""
+class SpectrumVisualizationPopup(SpectrumVisualization):
+    """Spectrum visualization of the popup window.
 
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.parser: Optional[MGFParser] = None
-        self.selected_spectrum_ids: List[int] = []
-        self.show_combined_plot = tk.BooleanVar(value=False)
-        self.ppm_tolerance = tk.DoubleVar(value=20.0)
-        self.top_fragments_count = tk.IntVar(
-            value=15
-        )  # Number of top fragments to show
-        self.naming_scheme = "Numbered"  # Current spectrum naming scheme
-        self.show_massql_annotations = tk.BooleanVar(value=True)
-        self.massql_color_fragments = tk.BooleanVar(value=True)
-        self.massql_show_arrows = tk.BooleanVar(value=False)
-        self._massql_annotations: List[Any] = []
-        self._massql_tolerance = Tolerance(0.01, "Da")
+    Offers the same interaction as the main window: CTRL pan/zoom, double-click
+    reset, fragment hover/pin, right-click menu and the precursor m/z indication.
+    """
 
-        self._create_widgets()
-
-    def set_massql_annotations(
-        self, annotations: List[Dict[str, Any]], tolerance: Optional[Any]
-    ):
-        """Set the MassQL annotations to draw (call before loading the data).
-
-        Args:
-            annotations: Configured entries with name, query, color and enabled.
-            tolerance: Default tolerance as Tolerance or dictionary with value and unit.
-        """
-        self._massql_annotations = compile_annotations(annotations)
-        self._massql_tolerance = tolerance_from_config(tolerance)
-
-    def _active_massql_annotations(self) -> List[Any]:
-        """Return the annotations to draw, or an empty list if they are hidden."""
-        return self._massql_annotations if self.show_massql_annotations.get() else []
-
-    def _fragment_color_annotations(self) -> List[Any]:
-        """Return the annotations used to color fragments, or an empty list."""
-        return (
-            self._active_massql_annotations()
-            if self.massql_color_fragments.get()
-            else []
-        )
-
-    def _create_widgets(self):
-        """Create the visualization widgets."""
-        # Header with controls
-        header_frame = ttk.Frame(self)
-        header_frame.pack(fill="x", padx=5, pady=5)
-
-        ttk.Label(
-            header_frame, text="Spectrum Visualization", font=("Arial", 12, "bold")
-        ).pack(side="left")
-
-        # Controls frame
-        controls_frame = ttk.Frame(header_frame)
-        controls_frame.pack(side="right")
-
-        # Combined plot checkbox
-        ttk.Checkbutton(
-            controls_frame,
-            text="Show Combined Plot",
-            variable=self.show_combined_plot,
-            command=self._plot_spectra,
-        ).pack(side="left", padx=(0, 10))
-
-        massql_row = ttk.Frame(self)
-        massql_row.pack(fill="x", padx=5)
-        ttk.Checkbutton(
-            massql_row,
-            text="Show MassQL annotations",
-            variable=self.show_massql_annotations,
-            command=self._plot_spectra,
-        ).pack(side="left", padx=(0, 10))
-        ttk.Checkbutton(
-            massql_row,
-            text="Color matching fragments",
-            variable=self.massql_color_fragments,
-            command=self._plot_spectra,
-        ).pack(side="left", padx=(0, 10))
-        ttk.Checkbutton(
-            massql_row,
-            text="Add arrows",
-            variable=self.massql_show_arrows,
-            command=self._plot_spectra,
-        ).pack(side="left")
-
-        # PPM tolerance for fragment matching in combined plot
-        ttk.Label(controls_frame, text="PPM tolerance:").pack(side="left", padx=(0, 2))
-        ppm_spinbox = ttk.Spinbox(
-            controls_frame,
-            from_=1.0,
-            to=100.0,
-            increment=1.0,
-            width=8,
-            textvariable=self.ppm_tolerance,
-            command=self._on_ppm_change,
-        )
-        ppm_spinbox.pack(side="left", padx=(0, 10))
-        ppm_spinbox.bind("<KeyRelease>", self._on_ppm_change)
-
-        # Top fragments count for combined plot
-        ttk.Label(controls_frame, text="Top fragments:").pack(side="left", padx=(0, 2))
-        fragments_spinbox = ttk.Spinbox(
-            controls_frame,
-            from_=5,
-            to=50,
-            increment=1,
-            width=6,
-            textvariable=self.top_fragments_count,
-            command=self._on_fragments_count_change,
-        )
-        fragments_spinbox.pack(side="left")
-        fragments_spinbox.bind("<KeyRelease>", self._on_fragments_count_change)
-
-        # Matplotlib figure
-        self.figure = Figure(figsize=(10, 6), dpi=100)
-        self.canvas = FigureCanvasTkAgg(self.figure, self)
-        self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=5, pady=(5, 0))
-        self.canvas.mpl_connect("button_press_event", self._on_canvas_press)
-
-        # Add navigation toolbar
-        toolbar_frame = ttk.Frame(self)
-        toolbar_frame.pack(fill="x", padx=5, pady=(0, 5))
-        self.toolbar = NavigationToolbar2Tk(self.canvas, toolbar_frame)
-        self.toolbar.update()
-
-    def _get_spectrum_display_name(self, spectrum_or_id):
-        """Get the display name for a spectrum based on the current naming scheme."""
-        # Handle both spectrum objects and spectrum IDs
-        if isinstance(spectrum_or_id, (str, int)):
-            # It's a spectrum ID, find the spectrum object
-            spectrum_id = spectrum_or_id
-            if not self.parser:
-                return f"S {spectrum_id}"
-
-            spectrum = next(
-                (s for s in self.parser.spectra if s.spectrum_id == spectrum_id), None
-            )
-            if not spectrum:
-                return f"S {spectrum_id}"
-        else:
-            # It's already a spectrum object
-            spectrum = spectrum_or_id
-            spectrum_id = spectrum.spectrum_id
-
-        # Use the local naming scheme
-        if self.naming_scheme == "Numbered":
-            return f"S {spectrum_id}"
-        else:
-            # Use the metadata value for the naming key
-            name_value = _naming_value(spectrum, self.naming_scheme)
-            if name_value:
-                return str(name_value)
-            else:
-                return f"S {spectrum_id}"  # Fall back to numbered if key not found
-
-    def load_data(self, parser: MGFParser, selected_spectrum_ids: List[int]):
-        """Load and visualize selected spectra."""
-        self.parser = parser
-        self.selected_spectrum_ids = selected_spectrum_ids
-        self._plot_spectra()
-
-    def _on_canvas_press(self, event):
-        """Reset the view to fit the entire spectrum on double-click."""
-        gui_event = getattr(event, "guiEvent", None)
-        ctrl_pressed = bool(getattr(gui_event, "state", 0) & 0x0004)
-        if (
-            event.dblclick
-            and event.button == 1
-            and event.inaxes
-            and (ctrl_pressed or not self.toolbar.mode)
-        ):
-            _fit_spectrum_axes(self.figure)
-            self.canvas.draw_idle()
-
-    def _plot_spectra(self):
-        """Plot the selected spectra."""
-        self.figure.clear()
-
-        if not self.parser or not self.selected_spectrum_ids:
-            ax = self.figure.add_subplot(111)
-            ax.text(
-                0.5,
-                0.5,
-                "No spectra selected",
-                ha="center",
-                va="center",
-                transform=ax.transAxes,
-            )
-            self.canvas.draw()
-            return
-
-        # Get selected spectra
-        selected_spectra = [
-            s
-            for s in self.parser.spectra
-            if s.spectrum_id in self.selected_spectrum_ids
-        ]
-
-        if not selected_spectra:
-            return
-
-        if self.show_combined_plot.get() and len(selected_spectra) > 1:
-            self._plot_combined_spectra(selected_spectra)
-        else:
-            self._plot_individual_spectra(selected_spectra)
-
-    def _plot_individual_spectra(self, selected_spectra):
-        """Plot individual spectra in separate subplots."""
-        # Limit to 10 spectra for popup
-        if len(selected_spectra) > 10:
-            selected_spectra = selected_spectra[:10]
-
-        # Calculate global m/z limits
-        global_mz_min = float("inf")
-        global_mz_max = float("-inf")
-
-        for spectrum in selected_spectra:
-            if spectrum.ions.size > 0:
-                mz_values = spectrum.ions[:, 0]
-                global_mz_min = min(global_mz_min, mz_values.min())
-                global_mz_max = max(global_mz_max, mz_values.max())
-
-        # Add padding
-        if global_mz_min != float("inf") and global_mz_max != float("-inf"):
-            mz_range = global_mz_max - global_mz_min
-            padding = mz_range * 0.02
-            global_mz_min -= padding
-            global_mz_max += padding
-        else:
-            global_mz_min, global_mz_max = 0, 1000
-
-        # Create subplots
-        n_spectra = len(selected_spectra)
-        for i, spectrum in enumerate(selected_spectra):
-            is_last = i == n_spectra - 1
-            ax = self.figure.add_subplot(n_spectra, 1, i + 1)
-            self._plot_single_spectrum(
-                ax, spectrum, (global_mz_min, global_mz_max), is_last
-            )
-
-        self.figure.tight_layout(pad=0.5, h_pad=0.2)
-        self.canvas.draw()
-
-    def _plot_single_spectrum(self, ax, spectrum, mz_limits=None, is_last=False):
-        """Plot a single spectrum as a stick chart."""
-        if spectrum.ions.size == 0:
-            ax.text(
-                0.5,
-                0.5,
-                "No ion data",
-                ha="center",
-                va="center",
-                transform=ax.transAxes,
-            )
-            if mz_limits:
-                ax.set_xlim(mz_limits)
-            return
-
-        mz_values = spectrum.ions[:, 0]
-        intensity_values = spectrum.ions[:, 1]
-
-        # Create stick plot
-        ax.vlines(mz_values, 0, intensity_values, colors="blue", linewidth=1.5)
-
-        # Only show x-axis label and ticks on the last spectrum
-        if is_last:
-            ax.set_xlabel("m/z")
-        else:
-            ax.set_xticklabels([])
-            ax.tick_params(axis="x", which="both", bottom=False)
-
-        ax.set_ylabel(f"S {spectrum.spectrum_id}\nIntensity", fontsize=9)
-        ax.grid(True, alpha=0.3)
-
-        # Set limits
-        if mz_limits:
-            ax.set_xlim(mz_limits)
-        elif len(mz_values) > 0:
-            ax.set_xlim(mz_values.min() * 0.95, mz_values.max() * 1.05)
-
-        if len(intensity_values) > 0:
-            ax.set_ylim(0, intensity_values.max() * 1.1)
-
-        draw_annotations(
-            ax,
-            spectrum,
-            intensity_values,
-            self._active_massql_annotations(),
-            self._massql_tolerance,
-            self.massql_color_fragments.get(),
-            self.massql_show_arrows.get(),
-        )
-
-    def _plot_combined_spectra(self, selected_spectra):
-        """Plot all selected spectra in a combined plot with fragment matching."""
-        # Limit to 10 spectra
-        if len(selected_spectra) > 10:
-            selected_spectra = selected_spectra[:10]
-
-        ax = self.figure.add_subplot(111)
-
-        # Use the same combined plotting logic as the main visualization
-        all_fragments = {}
-        spectrum_colors = plt.cm.tab10(
-            np.linspace(0, 1, min(len(selected_spectra), 10))
-        )
-        spectrum_info = {}
-
-        for i, spectrum in enumerate(selected_spectra):
-            if spectrum.ions.size == 0:
-                continue
-
-            mz_values = spectrum.ions[:, 0]
-            intensity_values = spectrum.ions[:, 1]
-
-            # Sum-scale intensities
-            total_intensity = np.sum(intensity_values)
-            if total_intensity > 0:
-                relative_intensities = intensity_values / total_intensity
-            else:
-                relative_intensities = intensity_values
-
-            spectrum_info[spectrum.spectrum_id] = {
-                "color": spectrum_colors[i],
-                "index": i,
-                "label": self._get_spectrum_display_name(spectrum),
-            }
-
-            for mz, rel_intensity in zip(mz_values, relative_intensities):
-                if mz not in all_fragments:
-                    all_fragments[mz] = []
-                all_fragments[mz].append((spectrum.spectrum_id, rel_intensity))
-
-        # Group fragments by similar m/z values
-        fragment_groups = self._group_fragments_by_mz(
-            all_fragments, self.ppm_tolerance.get()
-        )
-
-        # Calculate total intensity for each fragment group and sort by intensity
-        fragment_intensities = []
-        for group_mz, fragments_in_group in fragment_groups.items():
-            if (
-                len(fragments_in_group) > 1
-            ):  # Only consider fragments present in multiple spectra
-                total_intensity = sum(
-                    rel_intensity for _, rel_intensity in fragments_in_group
-                )
-                fragment_intensities.append(
-                    (total_intensity, group_mz, fragments_in_group)
-                )
-
-        # Sort by total intensity (descending) and take top N
-        top_fragments_count = self.top_fragments_count.get()
-        fragment_intensities.sort(key=lambda x: x[0], reverse=True)
-        top_fragments = fragment_intensities[:top_fragments_count]
-
-        # Create a plot showing spectra on x-axis and relative abundance on y-axis
-
-        # Sort spectrum IDs by their display names using natural sorting
-        sorted_spec_ids = list(spectrum_info.keys())
-        try:
-            sorted_spec_ids = natsorted(
-                sorted_spec_ids,
-                key=lambda spec_id: self._get_spectrum_display_name(spec_id),
-            )
-        except NameError:
-            # Fallback to regular sorting if natsort is not available
-            sorted_spec_ids = sorted(
-                sorted_spec_ids,
-                key=lambda spec_id: self._get_spectrum_display_name(spec_id),
-            )
-
-        spectrum_positions = {spec_id: i for i, spec_id in enumerate(sorted_spec_ids)}
-        spectrum_labels = [
-            self._get_spectrum_display_name(spec_id) for spec_id in sorted_spec_ids
-        ]
-
-        # Plot each top fragment group as a line connecting spectra
-        for total_intensity, group_mz, fragments_in_group in top_fragments:
-            x_positions = []
-            y_intensities = []
-
-            sorted_fragments = sorted(
-                fragments_in_group,
-                key=lambda x: spectrum_info.get(x[0], {}).get("index", 999),
-            )
-
-            for spectrum_id, rel_intensity in sorted_fragments:
-                if spectrum_id in spectrum_info:
-                    x_positions.append(spectrum_positions[spectrum_id])
-                    y_intensities.append(rel_intensity)
-
-            if len(x_positions) > 1:
-                match = annotation_for_fragment(
-                    self._fragment_color_annotations(),
-                    group_mz,
-                    self._massql_tolerance,
-                )
-                ax.plot(
-                    x_positions,
-                    y_intensities,
-                    "o-",
-                    alpha=0.7,
-                    linewidth=2,
-                    markersize=6,
-                    label=f"m/z {group_mz:.4f}" + (f" ({match.name})" if match else ""),
-                    **({"color": match.color} if match else {}),
-                )
-
-        # Set x-axis to show spectrum names
-        ax.set_xticks(range(len(spectrum_labels)))
-        ax.set_xticklabels(spectrum_labels, rotation=45, ha="right")
-        ax.set_xlabel("Spectra")
-        ax.set_ylabel("Relative Abundance (Sum-scaled)")
-        ax.set_title(
-            f"Combined Spectrum Plot - Fragment Matching ({len(selected_spectra)} spectra)"
-        )
-        ax.grid(True, alpha=0.3)
-
-        # Add legend for fragment m/z values
-        handles, labels = ax.get_legend_handles_labels()
-        if len(handles) > 0:
-            legend_title = (
-                f"Top {min(len(handles), top_fragments_count)} fragments (by intensity)"
-            )
-            ax.legend(loc="upper right", framealpha=0.9, fontsize=8, title=legend_title)
-
-        self.figure.tight_layout()
-        self.canvas.draw()
-
-    def _group_fragments_by_mz(self, all_fragments, ppm_tolerance):
-        """Group fragments by similar m/z values within PPM tolerance."""
-        fragment_groups = {}
-        sorted_mz_values = sorted(all_fragments.keys())
-
-        for mz in sorted_mz_values:
-            group_found = False
-            for group_mz in fragment_groups:
-                ppm_diff = abs(mz - group_mz) / group_mz * 1e6
-                if ppm_diff <= ppm_tolerance:
-                    fragment_groups[group_mz].extend(all_fragments[mz])
-                    group_found = True
-                    break
-
-            if not group_found:
-                fragment_groups[mz] = all_fragments[mz][:]
-
-        return fragment_groups
-
-    def _on_ppm_change(self, event=None):
-        """Handle PPM tolerance change."""
-        if self.show_combined_plot.get():
-            self._plot_spectra()
-
-    def _on_fragments_count_change(self, event=None):
-        """Handle top fragments count change."""
-        if self.show_combined_plot.get():
-            self._plot_spectra()
+    ALLOW_CREATE_POPUP = False
 
 
 class FragmentDistributionDialog:
