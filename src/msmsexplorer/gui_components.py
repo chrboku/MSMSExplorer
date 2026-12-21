@@ -21,6 +21,7 @@ from .common_tags import (
     COMMON_TAG_LABELS,
     NAMING_SCHEME_COMMON_NAME,
     TAG_NAME,
+    TAG_SMILES,
     find_common_value,
     get_common_tags,
     TAG_FORMULA,
@@ -40,6 +41,7 @@ from .massql_annotations import (
     compile_annotations,
     draw_annotations,
     draw_arrows,
+    draw_fragment_mz_labels,
     tolerance_from_config,
 )
 
@@ -1978,11 +1980,7 @@ class MetadataEditor(ttk.Frame):
         if not self.parser or not spectrum_ids:
             return None, "No spectra selected"
 
-        # Common SMILES key names to check
-        smiles_keys = ["smiles", "SMILES", "Smiles", "smiles_code", "SMILES_CODE"]
-
         smiles_values = []
-        found_key = None
 
         for spectrum_id in spectrum_ids:
             spectrum = next(
@@ -1991,15 +1989,7 @@ class MetadataEditor(ttk.Frame):
             if not spectrum:
                 continue
 
-            # Find SMILES key in metadata
-            spectrum_smiles = None
-            for key in smiles_keys:
-                value = spectrum.get_metadata_value(key)
-                if value and value.strip():
-                    spectrum_smiles = value.strip()
-                    found_key = key
-                    break
-
+            spectrum_smiles = find_common_value(spectrum, TAG_SMILES)
             if spectrum_smiles:
                 smiles_values.append(spectrum_smiles)
             else:
@@ -4095,7 +4085,10 @@ class SpectrumVisualization(ttk.Frame):
     def _update_hover_effects(self, hit):
         """Show the neutral loss arrows of the hovered fragment and emphasize it.
 
-        The arrows appear even if arrows are switched off in the plot menu.
+        The arrows appear even if arrows are switched off in the plot menu. For
+        differences and seed queries the whole chain is shown: all its fragments are
+        emphasized, all its arrows are drawn and the m/z of all fragments is shown
+        above them, in the annotation color, while any of them is hovered.
 
         Args:
             hit: Result of ``_find_ion_at_event``, or None if no fragment is hovered.
@@ -4118,12 +4111,16 @@ class SpectrumVisualization(ttk.Frame):
             arrows = [
                 arrow
                 for arrow in self._hover_axis_data[hit["ax"]].get("arrows", [])
-                if hit["index"] in arrow.peaks
+                if arrow.involves(hit["index"])
             ]
             connected = {index for arrow in arrows for index in arrow.peaks}
             self._apply_stick_emphasis((hit["ax"], hit["index"], connected))
             if not self.massql_show_arrows.get():
                 self._hover_arrow_artists = draw_arrows(hit["ax"], arrows)
+            axis_data = self._hover_axis_data[hit["ax"]]
+            self._hover_arrow_artists += draw_fragment_mz_labels(
+                hit["ax"], arrows, axis_data["mz"], axis_data["plotted"]
+            )
         if had_arrows or self._hover_arrow_artists:
             self.canvas.draw_idle()
 
@@ -6523,13 +6520,7 @@ class SmartsFilterDialog:
             unique_smiles = []
 
             for spectrum in self.spectra:
-                smiles = (
-                    spectrum.metadata.get("SMILES")
-                    if "SMILES" in spectrum.metadata
-                    else spectrum.metadata.get("smiles")
-                    if "smiles" in spectrum.metadata
-                    else ""
-                )
+                smiles = find_common_value(spectrum, TAG_SMILES)
                 if not smiles:
                     continue
 

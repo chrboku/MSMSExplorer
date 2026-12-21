@@ -650,7 +650,10 @@ class OptionsDialog:
             tab,
             text=(
                 "Queries with a single MS2PROD, MS2NL or MS2DELTA condition are drawn "
-                "in the MS/MS spectrum, e.g. MS2NL=formula(H2O) or MS2PROD=91.0542."
+                "in the MS/MS spectrum, e.g. MS2NL=formula(H2O) or MS2PROD=91.0542. "
+                "Seed queries are drawn too: MS2PROD conditions of the form X, X+c "
+                "or X-c connected by AND, e.g. MS2PROD=X AND MS2PROD=X-formula(H2O) "
+                "AND MS2PROD=X-14.2343 (arrows lead from the seed X to each product)."
             ),
             foreground="gray",
             wraplength=700,

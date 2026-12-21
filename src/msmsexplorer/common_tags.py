@@ -14,6 +14,7 @@ TAG_FORMULA = "formula"
 TAG_ION_MODE = "ion_mode"
 TAG_ADDUCT = "adduct"
 TAG_NAME = "name"
+TAG_SMILES = "smiles"
 
 # Tags in display order with their labels
 COMMON_TAG_LABELS: Dict[str, str] = {
@@ -22,6 +23,7 @@ COMMON_TAG_LABELS: Dict[str, str] = {
     TAG_ION_MODE: "Ionization mode",
     TAG_ADDUCT: "Adduct",
     TAG_NAME: "Name",
+    TAG_SMILES: "SMILES",
 }
 
 DEFAULT_COMMON_TAGS: Dict[str, List[str]] = {
@@ -53,6 +55,14 @@ DEFAULT_COMMON_TAGS: Dict[str, List[str]] = {
         "IONTYPE",
     ],
     TAG_NAME: ["NAME", "TITLE", "COMPOUND_NAME"],
+    TAG_SMILES: [
+        "SMILES",
+        "CH$SMILES",
+        "CANONICAL_SMILES",
+        "ISOMERIC_SMILES",
+        "SMILES_CODE",
+        "COMPOUND_SMILES",
+    ],
 }
 
 NAMING_SCHEME_COMMON_NAME = "Name (common tag)"

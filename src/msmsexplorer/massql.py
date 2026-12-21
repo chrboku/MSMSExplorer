@@ -1166,8 +1166,8 @@ class MassQLQuery:
         root = self.root
         if not isinstance(root, Condition):
             raise MassQLError(
-                "Only queries with a single condition (no AND, OR, NOT or X) "
-                "can be visualized",
+                "Only queries with a single condition or a seed query "
+                "(MS2PROD=X AND MS2PROD=X-c ...) can be visualized",
                 0,
             )
         if root.kind not in ANNOTATION_KINDS:
@@ -1184,6 +1184,137 @@ class MassQLQuery:
         if root.excluded:
             raise MassQLError("Excluded conditions cannot be visualized", root.start)
         return root
+
+    def annotation_conditions(self) -> List[Condition]:
+        """Return the conditions of a query that can be visualized in a spectrum.
+
+        Two forms are supported: a single MS2PROD, MS2NL or MS2DELTA condition, or a
+        seed query, i.e. several MS2PROD conditions connected by AND that all
+        have the form ``X`` or ``X+c`` / ``X-c`` (c is a number or formula(...)) and
+        of which at least one is the seed ``X`` itself, e.g.
+        ``MS2PROD=X AND MS2PROD=X-formula(H2O) AND MS2PROD=X-14.2343``.
+
+        Returns:
+            List[Condition]: One condition for single queries; for seed queries all
+            conditions with the seed (first ``X``) at the first position.
+
+        Raises:
+            MassQLError: If the query cannot be visualized.
+        """
+        if not isinstance(self.root, AndNode):
+            return [self.simple_condition()]
+
+        conditions: List[Condition] = []
+        pending: List[Node] = [self.root]
+        while pending:
+            node = pending.pop(0)
+            if isinstance(node, AndNode):
+                pending[0:0] = node.children
+            elif isinstance(node, Condition):
+                conditions.append(node)
+            else:
+                raise MassQLError(
+                    "Only MS2PROD conditions of the form X, X+c or X-c connected "
+                    "by AND can be visualized",
+                    0,
+                )
+
+        for condition in conditions:
+            if condition.kind != "MS2PROD":
+                raise MassQLError(
+                    "Only MS2PROD conditions can be combined with X", condition.start
+                )
+            if condition.values is None or len(condition.values) != 1:
+                raise MassQLError(
+                    "Only a single value (no ANY or value list) can be visualized",
+                    condition.start,
+                )
+            if condition.excluded:
+                raise MassQLError(
+                    "Excluded conditions cannot be visualized", condition.start
+                )
+            value = condition.values[0]
+            if not value.uses_x or abs(value.slope - 1.0) > 1e-9:
+                raise MassQLError(
+                    "Every condition must have the form X, X+c or X-c", condition.start
+                )
+            if condition.ref_mz is not None and condition.ref_mz.uses_x:
+                raise MassQLError(
+                    "X cannot be used in intensity qualifiers", condition.start
+                )
+
+        seeds = [c for c in conditions if abs(c.values[0].intercept) < 1e-9]
+        if not seeds:
+            raise MassQLError(
+                "One condition must be the seed MS2PROD=X", conditions[0].start
+            )
+        seed = seeds[0]
+        return [seed] + [c for c in conditions if c is not seed]
+
+
+@dataclass(frozen=True)
+class SeedHit:
+    """A seed fragment and the products connected to it by fixed differences.
+
+    Attributes:
+        seed_index (int): Row of the seed fragment in ``spectrum.ions``.
+        product_indices (Tuple[int, ...]): Rows of the product fragments, one for
+            every condition after the seed, in the order of the conditions.
+    """
+
+    seed_index: int
+    product_indices: Tuple[int, ...]
+
+
+def find_seed_hits(
+    conditions: List[Condition], spectrum: Any, default_tolerance: Tolerance
+) -> List[SeedHit]:
+    """Find all seed fragments of a spectrum for which every product is present.
+
+    Args:
+        conditions (List[Condition]): Result of ``MassQLQuery.annotation_conditions``
+            of a seed query; the first condition is the seed.
+        spectrum (Spectrum): Spectrum with ``ions`` and ``metadata``.
+        default_tolerance (Tolerance): Tolerance for conditions without a
+            TOLERANCEMZ/TOLERANCEPPM qualifier.
+
+    Returns:
+        List[SeedHit]: The hits, at most ``MAX_ANNOTATION_HITS``. For each product
+        the peak closest to the expected m/z is used.
+    """
+    ions = np.asarray(spectrum.ions, dtype=float)
+    if ions.ndim != 2 or ions.shape[0] == 0 or ions.shape[1] < 2:
+        return []
+
+    order = np.argsort(ions[:, 0], kind="stable")
+    data = SpectrumData(ions[order, 0], ions[order, 1], get_precursor_mz(spectrum))
+    seed, products = conditions[0], conditions[1:]
+    masks = [c.peak_mask(data, None, default_tolerance) for c in products]
+    hits: List[SeedHit] = []
+
+    for seed_row in np.flatnonzero(seed.peak_mask(data, None, default_tolerance)):
+        seed_mz = float(data.mz[seed_row])
+        found = []
+        for condition, mask in zip(products, masks):
+            target = condition.values[0](seed_mz)
+            window = condition._tol(default_tolerance).window(target)
+            rows = [
+                row
+                for row in range(
+                    *data.peaks_in_window(target, window).indices(len(mask))
+                )
+                if mask[row] and row != seed_row
+            ]
+            if not rows:
+                break
+            found.append(min(rows, key=lambda row: abs(data.mz[row] - target)))
+        else:
+            hits.append(
+                SeedHit(int(order[seed_row]), tuple(int(order[r]) for r in found))
+            )
+            if len(hits) >= MAX_ANNOTATION_HITS:
+                break
+    return hits
 
 
 @dataclass(frozen=True)

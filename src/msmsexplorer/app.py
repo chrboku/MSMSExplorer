@@ -17,6 +17,7 @@ from .common_tags import (
     COMMON_TAG_LABELS,
     NAMING_SCHEME_COMMON_NAME,
     TAG_PRECURSOR_MZ,
+    TAG_SMILES,
     get_common_tags,
     set_common_tags,
 )
@@ -944,7 +945,11 @@ class MSMSExplorerApp:
             )
             return
 
-        result = self._canonicalize_smiles_for_key("smiles")
+        smiles_key = (
+            get_common_tags().find_key(self.parser.get_all_metadata_keys(), TAG_SMILES)
+            or "smiles"
+        )
+        result = self._canonicalize_smiles_for_key(smiles_key)
 
         if result.get("error"):
             messagebox.showinfo("Canonicalize SMILES", result["error"])
@@ -955,7 +960,7 @@ class MSMSExplorerApp:
         dialog.show(
             rows=result.get("rows", []),
             summary_text=result.get("summary"),
-            initial_key="smiles",
+            initial_key=smiles_key,
             on_key_change=self._handle_canonical_smiles_key_change,
         )
 

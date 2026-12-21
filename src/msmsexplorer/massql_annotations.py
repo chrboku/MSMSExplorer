@@ -12,8 +12,10 @@ from .massql import (
     Condition,
     MassQLError,
     MassQLQuery,
+    SeedHit,
     Tolerance,
     find_annotation_hits,
+    find_seed_hits,
 )
 
 LABEL_ALPHA = 0.45
@@ -30,12 +32,24 @@ class CompiledAnnotation:
     Attributes:
         name (str): Label shown in the plot.
         color (str): Color as ``#rrggbb``.
-        condition (Condition): The single condition of the query.
+        conditions (Tuple[Condition, ...]): The single condition of the query, or for
+            a seed query (``MS2PROD=X AND MS2PROD=X-c ...``) the seed condition
+            followed by the product conditions.
     """
 
     name: str
     color: str
-    condition: Condition
+    conditions: Tuple[Condition, ...]
+
+    @property
+    def condition(self) -> Condition:
+        """The single condition, or the seed condition of a seed query."""
+        return self.conditions[0]
+
+    @property
+    def is_seed(self) -> bool:
+        """True for a seed query with one or several products."""
+        return len(self.conditions) > 1
 
 
 @dataclass(frozen=True)
@@ -48,6 +62,10 @@ class AnnotationArrow:
         end_x (float): m/z where the loss ends (the product fragment).
         height (float): Plotted height at which the arrow is drawn.
         peaks (Tuple[int, ...]): Rows of ``spectrum.ions`` taking part in the loss.
+        show_mz (bool): True for arrows between fragments (differences and seed
+            queries), whose fragment m/z values are shown while hovering.
+        chain (Tuple[int, ...]): For seed queries all fragments of the chain (seed and
+            products), so hovering any of them shows the whole chain.
     """
 
     annotation: CompiledAnnotation
@@ -55,6 +73,12 @@ class AnnotationArrow:
     end_x: float
     height: float
     peaks: Tuple[int, ...]
+    show_mz: bool = False
+    chain: Tuple[int, ...] = ()
+
+    def involves(self, index: int) -> bool:
+        """True if the fragment takes part in this arrow or its chain."""
+        return index in self.peaks or index in self.chain
 
 
 @dataclass
@@ -72,19 +96,21 @@ class AnnotationResult:
     peak_artists: Dict[int, List[Any]] = field(default_factory=dict)
 
 
-def parse_annotation_query(text: str) -> Condition:
+def parse_annotation_query(text: str) -> List[Condition]:
     """Parse a query and check that it can be visualized.
 
     Args:
         text (str): MassQL query text.
 
     Returns:
-        Condition: The single MS2PROD, MS2NL or MS2DELTA condition.
+        List[Condition]: The single MS2PROD, MS2NL or MS2DELTA condition, or the
+        seed and product conditions of a seed query such as
+        ``MS2PROD=X AND MS2PROD=X-formula(H2O)``.
 
     Raises:
         MassQLError: If the query is invalid or cannot be visualized.
     """
-    return MassQLQuery(text).simple_condition()
+    return MassQLQuery(text).annotation_conditions()
 
 
 def compile_annotations(
@@ -104,12 +130,14 @@ def compile_annotations(
         if not entry.get("enabled", True):
             continue
         try:
-            condition = parse_annotation_query(str(entry.get("query", "")))
+            conditions = parse_annotation_query(str(entry.get("query", "")))
         except MassQLError:
             continue
         name = str(entry.get("name", "")).strip() or "MassQL"
         compiled.append(
-            CompiledAnnotation(name, str(entry.get("color", "#e6194b")), condition)
+            CompiledAnnotation(
+                name, str(entry.get("color", "#e6194b")), tuple(conditions)
+            )
         )
     return compiled
 
@@ -147,9 +175,9 @@ def annotation_for_fragment(
         Optional[CompiledAnnotation]: The matching annotation, or None.
     """
     for annotation in annotations:
-        condition = annotation.condition
-        if condition.kind != "MS2PROD":
+        if annotation.is_seed or annotation.condition.kind != "MS2PROD":
             continue
+        condition = annotation.condition
         target = condition.values[0](None)
         applied = condition.tolerance or tolerance
         if abs(mz - target) <= applied.window(target):
@@ -171,7 +199,9 @@ def draw_annotations(
     Matching peaks are redrawn in the annotation color. A peak matching several
     annotations is drawn dashed, one dash per annotation in alternating colors.
     Neutral losses and fragment differences can get an arrow, and the annotation
-    names are shown as faint labels next to the peak or arrow.
+    names are shown as faint labels next to the peak or arrow. For seed queries the
+    seed and all its products are colored and an arrow leads from the seed to each
+    product.
 
     Args:
         ax (matplotlib.axes.Axes): Axes with the stick plot; limits must be set.
@@ -179,10 +209,9 @@ def draw_annotations(
         plotted_intensities (np.ndarray): Plotted heights of the peaks (``ions`` order).
         annotations (List[CompiledAnnotation]): Annotations in priority order.
         tolerance (Tolerance): Tolerance for annotations without their own.
-        color_fragments (bool): Redraw matching fragments in the annotation color and
-            label them (neutral loss and difference hits are labeled at the fragment
-            if no arrows are drawn).
-        show_arrows (bool): Draw arrows for MS2NL and MS2DELTA hits, labeled at the arrow.
+        color_fragments (bool):         Redraw matching fragments in the annotation color.
+                show_arrows (bool): Draw arrows for MS2NL, MS2DELTA and seed hits, labeled at
+                    the arrow; MS2PROD fragments are labeled only if arrows are shown.
 
     Returns:
         AnnotationResult: Descriptions of the roles of each peak (row of
@@ -201,12 +230,26 @@ def draw_annotations(
     all_hits = []
 
     for annotation in annotations:
-        hits = find_annotation_hits(annotation.condition, spectrum, tolerance)
-        all_hits.append((annotation, hits))
-        _describe_hits(annotation, hits, mz, tolerance, descriptions)
-        for index in sorted({i for hit in hits for i in hit.peak_indices}):
+        if annotation.is_seed:
+            seed_hits = find_seed_hits(annotation.conditions, spectrum, tolerance)
+            all_hits.append((annotation, seed_hits))
+            _describe_seed_hits(annotation, seed_hits, mz, descriptions)
+            indices = {
+                i for hit in seed_hits for i in (hit.seed_index, *hit.product_indices)
+            }
+            result.arrows.extend(
+                _collect_seed_arrows(annotation, seed_hits, mz, heights)
+            )
+        else:
+            hits = find_annotation_hits(annotation.condition, spectrum, tolerance)
+            all_hits.append((annotation, hits))
+            _describe_hits(annotation, hits, mz, tolerance, descriptions)
+            indices = {i for hit in hits for i in hit.peak_indices}
+            result.arrows.extend(
+                _collect_arrows(annotation, hits, mz, heights, tolerance)
+            )
+        for index in sorted(indices):
             matches.setdefault(index, []).append(annotation)
-        result.arrows.extend(_collect_arrows(annotation, hits, mz, heights, tolerance))
 
     if color_fragments:
         for index, matched in matches.items():
@@ -214,14 +257,13 @@ def draw_annotations(
                 ax, mz[index], heights[index], [a.color for a in matched]
             )
 
+    # Without arrows the fragments are only colored; with arrows, neutral losses,
+    # differences and seed products are labeled at their arrows
     for annotation, hits in all_hits:
-        if not color_fragments:
+        if not (color_fragments and show_arrows):
             break
         for hit in hits:
-            if hit.kind == "MS2PROD":
-                index = hit.peak_indices[0]
-                _draw_label(ax, annotation, mz[index], heights[index], label_slots)
-            elif hit.kind == "MS2NL" and not show_arrows:
+            if not isinstance(hit, SeedHit) and hit.kind == "MS2PROD":
                 index = hit.peak_indices[0]
                 _draw_label(ax, annotation, mz[index], heights[index], label_slots)
 
@@ -263,6 +305,56 @@ def draw_arrows(
                 slots,
             )
         )
+    return artists
+
+
+def draw_fragment_mz_labels(
+    ax: Any,
+    arrows: List[AnnotationArrow],
+    mz: np.ndarray,
+    heights: np.ndarray,
+) -> List[Any]:
+    """Show the m/z values of the fragments connected by arrows above the fragments.
+
+    Only arrows between fragments (differences and seed queries) are considered. Each
+    value is drawn in the color of its annotation; values of annotations sharing a
+    fragment are stacked.
+
+    Args:
+        ax (matplotlib.axes.Axes): Axes with the stick plot.
+        arrows (List[AnnotationArrow]): Arrows whose fragments get a label.
+        mz (np.ndarray): m/z of the plotted peaks (``ions`` order).
+        heights (np.ndarray): Plotted heights of the peaks (``ions`` order).
+
+    Returns:
+        List[Any]: The created artists, so they can be removed again.
+    """
+    artists = []
+    drawn = set()
+    stacked: Dict[int, int] = {}
+    for arrow in arrows:
+        if not arrow.show_mz:
+            continue
+        for index in arrow.peaks:
+            if (index, arrow.annotation.color) in drawn:
+                continue
+            drawn.add((index, arrow.annotation.color))
+            slot = stacked.get(index, 0)
+            stacked[index] = slot + 1
+            artists.append(
+                ax.annotate(
+                    f"{mz[index]:.4f}",
+                    xy=(mz[index], heights[index]),
+                    xytext=(0, 3 + slot * LABEL_LINE_POINTS),
+                    textcoords="offset points",
+                    ha="center",
+                    va="bottom",
+                    fontsize=LABEL_FONT_SIZE,
+                    color=arrow.annotation.color,
+                    zorder=5,
+                    clip_on=True,
+                )
+            )
     return artists
 
 
@@ -313,9 +405,60 @@ def _collect_arrows(
                     float(mz[light]),
                     min(heights[light], heights[heavy]),
                     (light, heavy),
+                    True,
                 )
             )
     return arrows
+
+
+def _collect_seed_arrows(
+    annotation: CompiledAnnotation,
+    hits: List[SeedHit],
+    mz: np.ndarray,
+    heights: np.ndarray,
+) -> List[AnnotationArrow]:
+    """Build one arrow from the seed to each product of the hits of a seed query."""
+    arrows = []
+    for hit in hits:
+        seed = hit.seed_index
+        for product in hit.product_indices:
+            arrows.append(
+                AnnotationArrow(
+                    annotation,
+                    float(mz[seed]),
+                    float(mz[product]),
+                    min(heights[seed], heights[product]),
+                    (seed, product),
+                    True,
+                    (seed, *hit.product_indices),
+                )
+            )
+    return arrows
+
+
+def _describe_seed_hits(
+    annotation: CompiledAnnotation,
+    hits: List[SeedHit],
+    mz: np.ndarray,
+    descriptions: Dict[int, List[str]],
+) -> None:
+    """Add the roles of seed and product fragments of a seed query to descriptions."""
+    name = annotation.name
+
+    def add(index: int, text: str) -> None:
+        lines = descriptions.setdefault(index, [])
+        if len(lines) < MAX_DESCRIPTIONS_PER_PEAK and text not in lines:
+            lines.append(text)
+
+    offsets = [c.values[0].intercept for c in annotation.conditions[1:]]
+    for hit in hits:
+        seed_mz = mz[hit.seed_index]
+        add(hit.seed_index, f"{name}: seed fragment X = m/z {seed_mz:.4f}")
+        for product, offset in zip(hit.product_indices, offsets):
+            add(
+                product,
+                f"{name}: product X{offset:+.4f} from seed m/z {seed_mz:.4f}",
+            )
 
 
 def _draw_peak(ax: Any, x: float, height: float, colors: List[str]) -> List[Any]:
