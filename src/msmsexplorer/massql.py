@@ -6,6 +6,8 @@ boolean operators (AND, OR, NOT), brackets, a fragment-difference condition (MS2
 and intensity qualifiers relative to the precursor or a reference fragment.
 """
 
+import csv
+import io
 import math
 import re
 from dataclasses import dataclass, field
@@ -90,51 +92,6 @@ AMINO_ACID_RESIDUES = {
     "W": "C11H10N2O",
 }
 
-EXAMPLES: List[Tuple[str, str]] = [
-    ("Fragment present", "QUERY scaninfo(MS2DATA) WHERE MS2PROD=91.0542"),
-    (
-        "Two fragments present (ppm tolerance)",
-        "MS2PROD=91.0542:TOLERANCEPPM=10 AND MS2PROD=65.0386:TOLERANCEPPM=10",
-    ),
-    ("Fragment absent", "MS2PROD=91.0542 AND NOT MS2PROD=77.0386"),
-    ("Fragment absent (EXCLUDED qualifier)", "MS2PROD=226.18:EXCLUDED"),
-    ("Loss of water from precursor", "MS2NL=formula(H2O)"),
-    ("Hexose loss (162.0528) from precursor", "MS2NL=formula(C6H10O5)"),
-    (
-        "Loss of water between two fragments (keyword)",
-        "MS2DELTA=formula(H2O):INTENSITYPERCENT=5",
-    ),
-    (
-        "Loss of water between two fragments (variable X)",
-        "MS2PROD=X AND MS2PROD=X-formula(H2O) AND X=range(min=100, max=500)",
-    ),
-    (
-        "Either fragment, with logical operators",
-        "(MS2PROD=85.0284 OR MS2PROD=127.0390) AND NOT MS2NL=formula(CO2)",
-    ),
-    (
-        "At least 2 of 3 fragments (CARDINALITY)",
-        "MS2PROD=(86.0964 OR 120.0808 OR 136.0757):CARDINALITY=range(min=2, max=3)",
-    ),
-    (
-        "Intense fragment (>= 20 % of base peak)",
-        "MS2PROD=184.0733:TOLERANCEPPM=10:INTENSITYPERCENT=20",
-    ),
-    (
-        "Fragment >= 50 % of precursor peak",
-        "MS2PROD=91.0542:INTENSITYPRECPERCENT=50",
-    ),
-    (
-        "Fragment >= 10 % of another fragment",
-        "MS2PROD=65.0386:INTENSITYREFMZ=91.0542:INTENSITYREFPERCENT=10",
-    ),
-    (
-        "Bromine isotope pattern in fragments",
-        "MS2PROD=X:INTENSITYPERCENT=5 AND MS2PROD=X+1.997954"
-        ":INTENSITYREFMZ=X:INTENSITYREFPERCENT=50",
-    ),
-]
-
 DOCUMENTATION = """\
 MassQL - Mass Spec Query Language (subset)
 Based on https://mwang87.github.io/MassQueryLanguage_Documentation/
@@ -142,7 +99,8 @@ Based on https://mwang87.github.io/MassQueryLanguage_Documentation/
 QUERY STRUCTURE
   QUERY scaninfo(MS2DATA) WHERE <condition> AND <condition> ...
   The "QUERY ... WHERE" prefix is optional; only MS2DATA is supported.
-  Keywords are case-insensitive. Text after # is a comment.
+  Keywords are case-insensitive. Text after # up to the end of the line is a
+  comment, e.g. "MS2PROD=91.05 # phenyl fragment".
 
 CONDITIONS  (<condition>=<value>)
   MS2PROD=m     fragment peak at m/z m is present (synonym: MS2MZ)
@@ -1018,11 +976,100 @@ def amino_acid_delta(sequence: str, position: Optional[int] = None) -> float:
 # ------------------------------------------------------------------------ query
 
 
+def _remove_comments(text: str) -> Tuple[str, List[int]]:
+    """Remove every "#" and the text after it up to the end of its line.
+
+    Args:
+        text (str): Query text.
+
+    Returns:
+        Tuple[str, List[int]]: The query without comments, and for each character
+        of that query (plus the end) its offset in the original text.
+    """
+    kept_chars = []
+    offsets = []
+    in_comment = False
+    for index, char in enumerate(text):
+        if char == "\n":
+            in_comment = False
+        elif char == "#":
+            in_comment = True
+        if not in_comment:
+            kept_chars.append(char)
+            offsets.append(index)
+    offsets.append(len(text))
+    return "".join(kept_chars), offsets
+
+
+def strip_comments(text: str) -> str:
+    """Return the query text without its comments.
+
+    Args:
+        text (str): Query text, possibly containing "#" comments.
+
+    Returns:
+        str: The query text with every comment removed.
+    """
+    return _remove_comments(text)[0]
+
+
+MASSQL_TSV_COLUMNS = ("name", "description", "massql")
+
+
+def parse_massql_tsv(content: str) -> List[Tuple[str, str, str]]:
+    """Read named MassQL queries from tab-separated text.
+
+    The first row is a header if it contains a column named "name", "description"
+    or "massql" (case-insensitive). Otherwise the columns are taken by position:
+    name, description and query. Rows without a query are skipped.
+
+    Args:
+        content (str): Text of the TSV file.
+
+    Returns:
+        List[Tuple[str, str, str]]: (name, description, query) of every row with a query.
+
+    Raises:
+        ValueError: If no row contains a query.
+    """
+    rows = [
+        row
+        for row in csv.reader(io.StringIO(content), delimiter="\t")
+        if any(cell.strip() for cell in row)
+    ]
+    header = [cell.strip().lower() for cell in rows[0]] if rows else []
+    if any(column in header for column in MASSQL_TSV_COLUMNS):
+        columns = [
+            header.index(column) if column in header else position
+            for position, column in enumerate(MASSQL_TSV_COLUMNS)
+        ]
+        rows = rows[1:]
+    else:
+        columns = list(range(len(MASSQL_TSV_COLUMNS)))
+    name_index, description_index, query_index = columns
+
+    entries = []
+    for row in rows:
+        cells = [cell.strip() for cell in row]
+        query = cells[query_index] if query_index < len(cells) else ""
+        if not query:
+            continue
+        name = cells[name_index] if name_index < len(cells) else ""
+        description = cells[description_index] if description_index < len(cells) else ""
+        entries.append((name or f"Query {len(entries) + 1}", description, query))
+    if not entries:
+        raise ValueError(
+            "No MassQL queries found. Put the queries into the column 'massql' "
+            "(or the third column)."
+        )
+    return entries
+
+
 class MassQLQuery:
     """A parsed MassQL query that can be matched against spectra.
 
     Attributes:
-        text (str): The original query text.
+        text (str): The original query text, including comments.
         root (Node): Boolean query tree.
     """
 
@@ -1030,12 +1077,30 @@ class MassQLQuery:
         """Parse the query.
 
         Args:
-            text (str): MassQL query text.
+            text (str): MassQL query text. Comments start with "#".
+
+        Raises:
+            MassQLError: If the query is invalid or uses unsupported features. The
+                error position refers to the original text.
+        """
+        self.text = text
+        cleaned, offsets = _remove_comments(text)
+        try:
+            self._parse(cleaned)
+        except MassQLError as error:
+            if error.position is not None:
+                error.position = offsets[min(error.position, len(offsets) - 1)]
+            raise
+
+    def _parse(self, text: str):
+        """Build the query tree from text without comments.
+
+        Args:
+            text (str): MassQL query text without comments.
 
         Raises:
             MassQLError: If the query is invalid or uses unsupported features.
         """
-        self.text = text
         self.root = _Parser(text).parse()
         conditions = self.root.conditions()
         self._x_conditions = [c for c in conditions if c.uses_x]

@@ -1,0 +1,2 @@
+# Two fragments present (ppm tolerance)
+MS2PROD=91.0542:TOLERANCEPPM=10 AND MS2PROD=65.0386:TOLERANCEPPM=10

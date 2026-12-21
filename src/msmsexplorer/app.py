@@ -298,7 +298,11 @@ class MSMSExplorerApp:
 
     def _open_options_dialog(self):
         """Launch the options dialog and persist any updates."""
-        dialog = OptionsDialog(self.root, self.config_data)
+        dialog = OptionsDialog(
+            self.root,
+            self.config_data,
+            available_keys=self.parser.get_all_metadata_keys(),
+        )
         if not dialog.result:
             return
 

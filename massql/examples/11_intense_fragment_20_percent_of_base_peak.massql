@@ -1,0 +1,2 @@
+# Intense fragment (>= 20 % of base peak)
+MS2PROD=184.0733:TOLERANCEPPM=10:INTENSITYPERCENT=20

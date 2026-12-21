@@ -1,0 +1,2 @@
+# At least 2 of 3 fragments (CARDINALITY)
+MS2PROD=(86.0964 OR 120.0808 OR 136.0757):CARDINALITY=range(min=2, max=3)

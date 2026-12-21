@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import messagebox, ttk
 from typing import Any, Dict, List, Optional
 
@@ -11,13 +12,22 @@ from typing import Any, Dict, List, Optional
 class OptionsDialog:
     """Dialog for editing persistent application options."""
 
-    def __init__(self, parent: tk.Misc, initial_config: Dict[str, Any]):
+    def __init__(
+        self,
+        parent: tk.Misc,
+        initial_config: Dict[str, Any],
+        available_keys: Optional[List[str]] = None,
+    ):
         self.parent = parent
         self.initial_config = copy.deepcopy(initial_config)
         self.result: Optional[Dict[str, Any]] = None
 
         self._groups: List[Dict[str, Any]] = []
         self._active_group_index: Optional[int] = None
+        self._available_keys: List[str] = list(available_keys or [])
+        self._key_entry: Optional[ttk.Entry] = None
+        self._key_dropdown: Optional[tk.Toplevel] = None
+        self._key_dropdown_list: Optional[tk.Listbox] = None
 
         self.dialog = tk.Toplevel(parent)
         self.dialog.title("Options")
@@ -117,9 +127,13 @@ class OptionsDialog:
         key_controls.pack(fill="x", pady=(6, 0))
 
         self.new_key_var = tk.StringVar()
-        ttk.Entry(key_controls, textvariable=self.new_key_var, width=20).grid(
-            row=0, column=0, padx=2
+        self._key_entry = ttk.Entry(
+            key_controls, textvariable=self.new_key_var, width=20
         )
+        self._key_entry.grid(row=0, column=0, padx=2)
+        self._key_entry.bind("<KeyRelease>", self._on_key_entry_release)
+        self._key_entry.bind("<Down>", lambda _event: self._focus_key_dropdown())
+        self._key_entry.bind("<Escape>", lambda _event: self._hide_key_dropdown())
         ttk.Button(key_controls, text="Add", command=self._add_key).grid(
             row=0, column=1, padx=2
         )
@@ -255,6 +269,97 @@ class OptionsDialog:
         self.group_listbox.selection_set(self._active_group_index)
 
     # ------------------------------------------------------------------
+    # Key suggestion dropdown
+    # ------------------------------------------------------------------
+    def _on_key_entry_release(self, event: tk.Event) -> None:
+        """Update the key suggestions after the user types in the key entry."""
+        if event.keysym in ("Escape", "Down", "Return"):
+            return
+        self._refresh_key_suggestions()
+
+    def _refresh_key_suggestions(self) -> None:
+        """Show metadata keys containing the typed text (case-insensitive)."""
+        search_text = self.new_key_var.get().strip().lower()
+        if self._active_group_index is None or not search_text:
+            self._hide_key_dropdown()
+            return
+
+        existing = set(self._groups[self._active_group_index]["keys"])
+        matches = [
+            key
+            for key in self._available_keys
+            if key not in existing and search_text in key.lower()
+        ]
+        if not matches:
+            self._hide_key_dropdown()
+            return
+        self._show_key_dropdown(matches)
+
+    def _show_key_dropdown(self, matches: List[str]) -> None:
+        """Show the matching keys in a small popup directly below the key entry."""
+        entry = self._key_entry
+        if self._key_dropdown is None or not self._key_dropdown.winfo_exists():
+            dropdown = tk.Toplevel(self.dialog)
+            dropdown.withdraw()
+            dropdown.overrideredirect(True)
+            dropdown.transient(self.dialog)
+            listbox = tk.Listbox(
+                dropdown, exportselection=False, borderwidth=1, relief="solid"
+            )
+            listbox.pack(fill="both", expand=True)
+            listbox.bind("<ButtonRelease-1>", self._choose_key_suggestion)
+            listbox.bind("<Return>", self._choose_key_suggestion)
+            listbox.bind("<Escape>", lambda _event: self._return_focus_to_key_entry())
+            self._key_dropdown = dropdown
+            self._key_dropdown_list = listbox
+
+        listbox = self._key_dropdown_list
+        listbox.delete(0, tk.END)
+        for key in matches:
+            listbox.insert(tk.END, key)
+        listbox.configure(height=min(len(matches), 8))
+
+        dropdown = self._key_dropdown
+        dropdown.update_idletasks()
+        # Widen to the longest suggestion, but never narrower than the entry.
+        font = tkfont.Font(font=listbox.cget("font"))
+        longest = max((font.measure(key) for key in matches), default=0)
+        width = max(entry.winfo_width(), longest + 2 * listbox.cget("borderwidth") + 12)
+        x = entry.winfo_rootx()
+        y = entry.winfo_rooty() + entry.winfo_height()
+        dropdown.geometry(f"{width}x{dropdown.winfo_reqheight()}+{x}+{y}")
+        dropdown.deiconify()
+        dropdown.lift()
+
+    def _hide_key_dropdown(self) -> None:
+        """Hide the key suggestion popup, if it is open."""
+        if self._key_dropdown is not None and self._key_dropdown.winfo_exists():
+            self._key_dropdown.withdraw()
+
+    def _focus_key_dropdown(self) -> None:
+        """Move keyboard focus from the key entry into the open suggestion popup."""
+        if self._key_dropdown is None or not self._key_dropdown.winfo_viewable():
+            return
+        self._key_dropdown_list.focus_set()
+        self._key_dropdown_list.selection_clear(0, tk.END)
+        self._key_dropdown_list.selection_set(0)
+        self._key_dropdown_list.activate(0)
+
+    def _return_focus_to_key_entry(self) -> None:
+        """Close the suggestion popup and return focus to the key entry."""
+        self._hide_key_dropdown()
+        if self._key_entry is not None:
+            self._key_entry.focus_set()
+
+    def _choose_key_suggestion(self, event: Optional[tk.Event] = None) -> str:
+        """Copy the chosen key into the key entry and close the popup."""
+        selection = self._key_dropdown_list.curselection()
+        if selection:
+            self.new_key_var.set(self._key_dropdown_list.get(selection[0]))
+            self._return_focus_to_key_entry()
+        return "break"
+
+    # ------------------------------------------------------------------
     # Key operations
     # ------------------------------------------------------------------
     def _add_key(self) -> None:
@@ -278,6 +383,7 @@ class OptionsDialog:
         self.keys_listbox.selection_clear(0, tk.END)
         self.keys_listbox.selection_set(tk.END)
         self.new_key_var.set("")
+        self._hide_key_dropdown()
 
     def _remove_key(self) -> None:
         if self._active_group_index is None:

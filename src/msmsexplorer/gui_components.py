@@ -14,14 +14,16 @@ from typing import List, Dict, Any, Optional, Tuple
 import re
 import threading
 import time
+from pathlib import Path
 from .mgf_parser import MGFParser, Spectrum
 from .massql import (
     DOCUMENTATION as MASSQL_DOCUMENTATION,
-    EXAMPLES as MASSQL_EXAMPLES,
     MassQLError,
     MassQLQuery,
     Tolerance,
     highlight_spans,
+    parse_massql_tsv,
+    strip_comments,
 )
 
 # Natural sorting for spectrum names
@@ -155,6 +157,13 @@ class SpectrumTreeView(ttk.Frame):
         "unknown": {"foreground": "#000000"},
     }
     MASSQL_PROGRESS_STEP = 200
+    # Example queries, one file each, shown by "Load example"
+    MASSQL_EXAMPLES_DIR = Path(__file__).resolve().parents[2] / "massql" / "examples"
+    MASSQL_LOAD_FILE_TYPES = [
+        ("MassQL queries", "*.massql *.txt *.tsv"),
+        ("All files", "*.*"),
+    ]
+    MASSQL_SAVE_FILE_TYPES = [("MassQL query", "*.massql"), ("Text file", "*.txt")]
 
     # Layout of the grouping tag slots drawn on the main page
     TAG_SLOT_HEIGHT = 24
@@ -201,7 +210,9 @@ class SpectrumTreeView(ttk.Frame):
         # Popup widgets that must be refreshed when the grouping tags change
         self._popup_tags_frame: Optional[ttk.Frame] = None
         self._popup_entry_var: Optional[tk.StringVar] = None
-        self._popup_suggestions: Optional[tk.Listbox] = None
+        self._tag_entry_widget: Optional[ttk.Entry] = None
+        self._tag_dropdown: Optional[tk.Toplevel] = None
+        self._tag_dropdown_list: Optional[tk.Listbox] = None
         # Key suggestion list of the filter popup and the key field it currently serves
         self._key_suggestions: Optional[tk.Listbox] = None
         self._key_suggestion_target: Optional[tuple] = None
@@ -328,7 +339,11 @@ class SpectrumTreeView(ttk.Frame):
         self._popup_anchor = None
         self._popup_tags_frame = None
         self._popup_entry_var = None
-        self._popup_suggestions = None
+        self._tag_entry_widget = None
+        if self._tag_dropdown is not None and self._tag_dropdown.winfo_exists():
+            self._tag_dropdown.destroy()
+        self._tag_dropdown = None
+        self._tag_dropdown_list = None
         self._key_suggestions = None
         self._key_suggestion_target = None
         self._massql_editor = None
@@ -364,14 +379,12 @@ class SpectrumTreeView(ttk.Frame):
         self._popup_entry_var = tk.StringVar()
         entry = ttk.Entry(frame, textvariable=self._popup_entry_var, width=40)
         entry.pack(fill="x", pady=(4, 4))
-        entry.bind("<KeyRelease>", lambda _event: self._refresh_suggestions())
+        self._tag_entry_widget = entry
+        entry.bind("<KeyRelease>", self._on_tag_entry_key_release)
         entry.bind("<Return>", lambda _event: self._add_tag_from_popup())
+        entry.bind("<Down>", lambda _event: self._focus_tag_dropdown())
+        entry.bind("<Escape>", lambda _event: self._hide_tag_dropdown())
         entry.focus_set()
-
-        self._popup_suggestions = tk.Listbox(frame, height=8, exportselection=False)
-        self._popup_suggestions.pack(fill="both", expand=True)
-        self._popup_suggestions.bind("<<ListboxSelect>>", self._on_suggestion_selected)
-        self._refresh_suggestions()
 
         ttk.Button(frame, text="Add", command=self._add_tag_from_popup).pack(
             anchor="e", pady=(6, 0)
@@ -478,19 +491,15 @@ class SpectrumTreeView(ttk.Frame):
 
         options = ttk.Frame(tab)
         options.grid(row=2, column=0, sticky="ew", pady=(0, 4))
-        ttk.Label(options, text="Example").pack(side="left", padx=(0, 4))
-        example_box = ttk.Combobox(
-            options,
-            values=[name for name, _query in MASSQL_EXAMPLES],
-            state="readonly",
-            width=42,
+        ttk.Button(options, text="Load...", command=self._load_massql_file).pack(
+            side="left"
         )
-        example_box.set("Insert an example...")
-        example_box.pack(side="left")
-        example_box.bind(
-            "<<ComboboxSelected>>",
-            lambda _event: self._insert_massql_example(example_box),
+        ttk.Button(options, text="Save...", command=self._save_massql_file).pack(
+            side="left", padx=(6, 0)
         )
+        ttk.Button(
+            options, text="Load example...", command=self._load_massql_example
+        ).pack(side="left", padx=(6, 0))
         ttk.Combobox(
             options,
             textvariable=self.massql_tolerance_unit_var,
@@ -585,16 +594,189 @@ class SpectrumTreeView(ttk.Frame):
         self._apply_massql()
         return "break"
 
-    def _insert_massql_example(self, example_box: ttk.Combobox):
-        """Replace the editor content with the selected example query."""
-        index = example_box.current()
-        if index < 0 or self._massql_editor is None:
+    def _replace_massql_text(self, text: str):
+        """Replace the editor content with a query and check its syntax."""
+        if self._massql_editor is None:
             return
         self._massql_editor.delete("1.0", "end")
-        self._massql_editor.insert("1.0", MASSQL_EXAMPLES[index][1])
-        example_box.set("Insert an example...")
+        self._massql_editor.insert("1.0", text)
         self._massql_editor.focus_set()
         self._on_massql_edited()
+
+    def _open_massql_dialog(self, title: str) -> tk.Toplevel:
+        """Open a modal dialog above the filter popup."""
+        parent = self._massql_editor.winfo_toplevel()
+        dialog = tk.Toplevel(parent)
+        dialog.title(title)
+        dialog.transient(parent)
+        dialog.grab_set()
+        return dialog
+
+    @staticmethod
+    def _read_massql_text(path: Path) -> Optional[str]:
+        """Read a query file, showing an error if it cannot be read."""
+        try:
+            with open(path, encoding="utf-8-sig") as file:
+                return file.read()
+        except (OSError, UnicodeDecodeError) as error:
+            messagebox.showerror(
+                "Load MassQL query", f"Could not read {path.name}:\n{error}"
+            )
+            return None
+
+    def _load_massql_file(self):
+        """Load a text, MassQL or TSV file into the editor."""
+        path = filedialog.askopenfilename(
+            title="Load MassQL query", filetypes=self.MASSQL_LOAD_FILE_TYPES
+        )
+        if not path:
+            return
+        path = Path(path)
+        content = self._read_massql_text(path)
+        if content is None:
+            return
+        if path.suffix.lower() == ".tsv":
+            self._load_massql_tsv(content)
+        else:
+            self._replace_massql_text(content)
+
+    def _save_massql_file(self):
+        """Save the query in the editor to a text or MassQL file."""
+        text = self._massql_editor_text()
+        if not text.strip():
+            self._set_massql_status("There is no query to save.", "gray")
+            return
+        path = filedialog.asksaveasfilename(
+            title="Save MassQL query",
+            defaultextension=".massql",
+            filetypes=self.MASSQL_SAVE_FILE_TYPES,
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as file:
+                file.write(text)
+        except OSError as error:
+            messagebox.showerror(
+                "Save MassQL query", f"Could not save the file:\n{error}"
+            )
+            return
+        self._set_massql_status(f"Query saved to {Path(path).name}.", "#1a7f37")
+
+    def _load_massql_example(self):
+        """Choose one of the example query files and load it into the editor."""
+        examples = sorted(self.MASSQL_EXAMPLES_DIR.glob("*.massql"))
+        if not examples:
+            messagebox.showerror(
+                "Load example",
+                f"No example queries found in:\n{self.MASSQL_EXAMPLES_DIR}",
+            )
+            return
+        path = self._choose_massql_example(examples)
+        if path is None:
+            return
+        content = self._read_massql_text(path)
+        if content is not None:
+            self._replace_massql_text(content)
+
+    def _choose_massql_example(self, examples: List[Path]) -> Optional[Path]:
+        """Let the user pick an example file.
+
+        Args:
+            examples (List[Path]): Example query files to choose from.
+
+        Returns:
+            Optional[Path]: The chosen file, or None if the dialog was cancelled.
+        """
+        dialog = self._open_massql_dialog("Load example")
+        frame = ttk.Frame(dialog, padding=10)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Choose an example query:").pack(anchor="w")
+        listbox = tk.Listbox(
+            frame, height=min(len(examples), 16), width=70, exportselection=False
+        )
+        for path in examples:
+            listbox.insert("end", path.stem.replace("_", " "))
+        listbox.selection_set(0)
+        listbox.pack(fill="both", expand=True, pady=(4, 8))
+
+        chosen: Dict[str, Optional[Path]] = {"path": None}
+
+        def accept(_event=None):
+            selection = listbox.curselection()
+            if selection:
+                chosen["path"] = examples[selection[0]]
+                dialog.destroy()
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="Load", command=accept).pack(side="right")
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(
+            side="right", padx=(0, 6)
+        )
+        listbox.bind("<Double-Button-1>", accept)
+        dialog.bind("<Return>", accept)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.wait_window()
+        return chosen["path"]
+
+    def _load_massql_tsv(self, content: str):
+        """Let the user pick one query of a TSV table and load it into the editor.
+
+        Args:
+            content (str): Text of the TSV file.
+        """
+        try:
+            entries = parse_massql_tsv(content)
+        except ValueError as error:
+            messagebox.showerror("Load MassQL query", str(error))
+            return
+
+        dialog = self._open_massql_dialog("Load MassQL query from TSV")
+        frame = ttk.Frame(dialog, padding=10)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(2, weight=1)
+
+        name_box = ttk.Combobox(
+            frame,
+            values=[name for name, _description, _query in entries],
+            state="readonly",
+            width=70,
+        )
+        name_box.current(0)
+        name_box.grid(row=0, column=0, sticky="ew")
+        description_label = ttk.Label(frame, wraplength=520, justify="left")
+        description_label.grid(row=1, column=0, sticky="w", pady=(8, 8))
+        query_text = tk.Text(frame, height=8, width=70, wrap="word", font="TkFixedFont")
+        query_text.grid(row=2, column=0, sticky="nsew")
+
+        def show_entry(_event=None):
+            _name, description, query = entries[name_box.current()]
+            description_label.configure(text=description)
+            query_text.configure(state="normal")
+            query_text.delete("1.0", "end")
+            query_text.insert("1.0", query)
+            query_text.configure(state="disabled")
+
+        chosen: Dict[str, Optional[str]] = {"query": None}
+
+        def accept():
+            chosen["query"] = entries[name_box.current()][2]
+            dialog.destroy()
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=3, column=0, sticky="e", pady=(8, 0))
+        ttk.Button(buttons, text="OK", command=accept).pack(side="right")
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(
+            side="right", padx=(0, 6)
+        )
+        name_box.bind("<<ComboboxSelected>>", show_entry)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        show_entry()
+        dialog.wait_window()
+        if chosen["query"] is not None:
+            self._replace_massql_text(chosen["query"])
 
     def _set_massql_status(self, text: str, color: str = "black"):
         """Show a message below the MassQL editor, if the popup is open."""
@@ -643,10 +825,8 @@ class SpectrumTreeView(ttk.Frame):
             Optional[MassQLQuery]: The parsed query, or None if it is empty or invalid.
         """
         text = self._massql_editor_text()
-        if not text.strip():
-            self._set_massql_status(
-                "Enter a query or choose an example. See the reference below.", "gray"
-            )
+        if not strip_comments(text).strip():
+            self._set_massql_status("", "gray")
             return None
         try:
             query = MassQLQuery(text)
@@ -677,7 +857,7 @@ class SpectrumTreeView(ttk.Frame):
     def _apply_massql(self):
         """Evaluate the query on all spectra and show only the matching ones."""
         self.massql_text = self._massql_editor_text()
-        if not self.massql_text.strip():
+        if not strip_comments(self.massql_text).strip():
             self._remove_massql()
             return
         query = self._parse_massql()
@@ -859,9 +1039,15 @@ class SpectrumTreeView(ttk.Frame):
             ).pack(side="right")
             ttk.Label(row, text=tag).pack(side="left", fill="x", expand=True)
 
+    def _on_tag_entry_key_release(self, event):
+        """Update the metadata key dropdown after the user types in the tag entry."""
+        if event.keysym in ("Escape", "Down", "Return"):
+            return
+        self._refresh_suggestions()
+
     def _refresh_suggestions(self):
-        """Show metadata keys containing the typed text (case-insensitive) in the popup."""
-        if self._popup_suggestions is None or self._popup_entry_var is None:
+        """Show a dropdown of metadata keys containing the typed text (case-insensitive)."""
+        if self._popup_entry_var is None or self._tag_entry_widget is None:
             return
 
         search_text = self._popup_entry_var.get().strip().lower()
@@ -872,18 +1058,72 @@ class SpectrumTreeView(ttk.Frame):
             if key not in self.selected_grouping_tags
             and (not search_text or search_text in key.lower())
         ]
-
-        self._popup_suggestions.delete(0, "end")
-        for key in matches:
-            self._popup_suggestions.insert("end", key)
-
-    def _on_suggestion_selected(self, event=None):
-        """Copy the clicked metadata key into the popup entry."""
-        if self._popup_suggestions is None or self._popup_entry_var is None:
+        if not search_text or not matches:
+            self._hide_tag_dropdown()
             return
-        selection = self._popup_suggestions.curselection()
+        self._show_tag_dropdown(matches)
+
+    def _show_tag_dropdown(self, matches: List[str]):
+        """Show the matching metadata keys in a small popup under the tag entry."""
+        entry = self._tag_entry_widget
+        if self._tag_dropdown is None or not self._tag_dropdown.winfo_exists():
+            dropdown = tk.Toplevel(self)
+            dropdown.withdraw()
+            dropdown.overrideredirect(True)
+            dropdown.transient(self.winfo_toplevel())
+            listbox = tk.Listbox(
+                dropdown, exportselection=False, borderwidth=1, relief="solid"
+            )
+            listbox.pack(fill="both", expand=True)
+            listbox.bind("<ButtonRelease-1>", self._choose_tag_suggestion)
+            listbox.bind("<Return>", self._choose_tag_suggestion)
+            listbox.bind("<Escape>", lambda _event: self._return_focus_to_tag_entry())
+            self._tag_dropdown = dropdown
+            self._tag_dropdown_list = listbox
+
+        listbox = self._tag_dropdown_list
+        listbox.delete(0, "end")
+        for key in matches:
+            listbox.insert("end", key)
+        listbox.configure(height=min(len(matches), 8))
+
+        dropdown = self._tag_dropdown
+        dropdown.update_idletasks()
+        x = entry.winfo_rootx()
+        y = entry.winfo_rooty() + entry.winfo_height()
+        dropdown.geometry(f"{entry.winfo_width()}x{dropdown.winfo_reqheight()}+{x}+{y}")
+        dropdown.deiconify()
+        dropdown.lift()
+
+    def _hide_tag_dropdown(self):
+        """Hide the metadata key dropdown, if it is open."""
+        if self._tag_dropdown is not None and self._tag_dropdown.winfo_exists():
+            self._tag_dropdown.withdraw()
+
+    def _focus_tag_dropdown(self):
+        """Move the keyboard focus from the tag entry into the open dropdown."""
+        if self._tag_dropdown is None or not self._tag_dropdown.winfo_viewable():
+            return
+        self._tag_dropdown_list.focus_set()
+        self._tag_dropdown_list.selection_clear(0, "end")
+        self._tag_dropdown_list.selection_set(0)
+        self._tag_dropdown_list.activate(0)
+
+    def _return_focus_to_tag_entry(self):
+        """Close the dropdown and return the focus to the tag entry."""
+        self._hide_tag_dropdown()
+        if self._tag_entry_widget is not None:
+            self._tag_entry_widget.focus_set()
+
+    def _choose_tag_suggestion(self, event=None):
+        """Copy the chosen metadata key into the tag entry and close the dropdown."""
+        if self._tag_dropdown_list is None or self._popup_entry_var is None:
+            return "break"
+        selection = self._tag_dropdown_list.curselection()
         if selection:
-            self._popup_entry_var.set(self._popup_suggestions.get(selection[0]))
+            self._popup_entry_var.set(self._tag_dropdown_list.get(selection[0]))
+            self._return_focus_to_tag_entry()
+        return "break"
 
     def _add_tag_from_popup(self):
         """Add the text in the popup entry as a grouping tag."""
@@ -903,6 +1143,7 @@ class SpectrumTreeView(ttk.Frame):
             return
 
         self._popup_entry_var.set("")
+        self._hide_tag_dropdown()
         self.add_grouping_tag(tag)
 
     def add_grouping_tag(self, tag: str) -> bool:
@@ -1055,7 +1296,7 @@ class SpectrumTreeView(ttk.Frame):
             if key_regex[0]:
                 parts.append(f"{key_regex[0]} matches /{key_regex[1]}/")
             if self._applied_massql is not None:
-                query = " ".join(self._applied_massql.text.split())
+                query = " ".join(strip_comments(self._applied_massql.text).split())
                 parts.append(f"MassQL [{query}]")
             description = "Filter: " + " AND ".join(parts)
             if len(description) > 120:
@@ -3166,6 +3407,30 @@ class RegexEditorDialog:
         self.dialog.destroy()
 
 
+def _fit_spectrum_axes(figure: Figure) -> None:
+    """Fit every spectrum axis to its data and share one m/z range across them.
+
+    Args:
+        figure: Figure whose spectrum axes are reset.
+    """
+    axes = [ax for ax in figure.axes if ax.has_data()]
+    if not axes:
+        return
+
+    x_limits = []
+    for ax in axes:
+        ax.set_autoscale_on(True)  # Re-enable autoscaling disabled by set_xlim/set_ylim
+        ax.relim()
+        ax.autoscale_view()
+        x_limits.append(ax.get_xlim())
+
+    x_min = min(low for low, _ in x_limits)
+    x_max = max(high for _, high in x_limits)
+    for ax in axes:
+        ax.set_xlim(x_min, x_max)
+    figure.tight_layout()
+
+
 class SpectrumVisualization(ttk.Frame):
     """Component for visualizing spectra as stick charts."""
 
@@ -3618,6 +3883,18 @@ class SpectrumVisualization(ttk.Frame):
 
     def _on_canvas_press(self, event):
         """Start a CTRL pan/zoom, or pin the m/z annotation on left click."""
+        if (
+            event.dblclick
+            and event.button == 1
+            and event.inaxes is not None
+            and self._is_ctrl_pressed(event)
+        ):
+            # CTRL + double-click resets the view to fit the data
+            self._nav_drag = None
+            _fit_spectrum_axes(self.figure)
+            self.canvas.draw_idle()
+            return
+
         if (
             event.button in (1, 3)
             and event.inaxes is not None
@@ -8195,14 +8472,13 @@ class SpectrumVisualizationPopup(ttk.Frame):
         self.figure = Figure(figsize=(10, 6), dpi=100)
         self.canvas = FigureCanvasTkAgg(self.figure, self)
         self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=5, pady=(5, 0))
+        self.canvas.mpl_connect("button_press_event", self._on_canvas_press)
 
         # Add navigation toolbar
         toolbar_frame = ttk.Frame(self)
         toolbar_frame.pack(fill="x", padx=5, pady=(0, 5))
         self.toolbar = NavigationToolbar2Tk(self.canvas, toolbar_frame)
         self.toolbar.update()
-
-    def _get_spectrum_display_name(self, spectrum_or_id):
         """Get the display name for a spectrum based on the current naming scheme."""
         # Handle both spectrum objects and spectrum IDs
         if isinstance(spectrum_or_id, (str, int)):
@@ -8238,7 +8514,15 @@ class SpectrumVisualizationPopup(ttk.Frame):
         self.selected_spectrum_ids = selected_spectrum_ids
         self._plot_spectra()
 
-    def _plot_spectra(self):
+    def _on_canvas_press(self, event):
+        """Reset the view to fit the data on CTRL + double-click."""
+        gui_event = getattr(event, "guiEvent", None)
+        ctrl_pressed = bool(getattr(gui_event, "state", 0) & 0x0004)
+        if event.dblclick and event.button == 1 and event.inaxes and ctrl_pressed:
+            _fit_spectrum_axes(self.figure)
+            self.canvas.draw_idle()
+
+    def _get_spectrum_display_name(self, spectrum_or_id):
         """Plot the selected spectra."""
         self.figure.clear()
 

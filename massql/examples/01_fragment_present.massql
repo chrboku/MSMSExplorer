@@ -1,0 +1,2 @@
+# Fragment present
+QUERY scaninfo(MS2DATA) WHERE MS2PROD=91.0542

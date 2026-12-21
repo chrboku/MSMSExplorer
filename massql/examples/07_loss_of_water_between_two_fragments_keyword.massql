@@ -1,0 +1,2 @@
+# Loss of water between two fragments (keyword)
+MS2DELTA=formula(H2O):INTENSITYPERCENT=5

@@ -1,0 +1,2 @@
+# Either fragment, with logical operators
+(MS2PROD=85.0284 OR MS2PROD=127.0390) AND NOT MS2NL=formula(CO2)

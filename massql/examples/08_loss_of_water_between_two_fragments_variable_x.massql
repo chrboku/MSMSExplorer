@@ -1,0 +1,2 @@
+# Loss of water between two fragments (variable X)
+MS2PROD=X AND MS2PROD=X-formula(H2O) AND X=range(min=100, max=500)
