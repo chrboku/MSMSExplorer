@@ -326,6 +326,11 @@ class MSMSExplorerApp:
                 self.config_data.get("massql_annotations", []),
                 self.config_data.get("massql_annotation_tolerance"),
             )
+        if hasattr(self, "spectrum_tree"):
+            self.spectrum_tree.set_massql_annotations(
+                self.config_data.get("massql_annotations", []),
+                self.config_data.get("massql_annotation_tolerance"),
+            )
 
     def _on_massql_annotations_toggled(self, settings: Dict[str, bool]):
         """Persist the MassQL display options chosen in the plot menu."""

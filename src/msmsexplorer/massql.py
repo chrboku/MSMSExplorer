@@ -50,15 +50,13 @@ VALUE_QUALIFIERS = (
     "INTENSITYPRECPERCENT",
     "INTENSITYREFPERCENT",
     "INTENSITYREFMZ",
+    "INTENSITYMATCH",
+    "INTENSITYMATCHPERCENT",
     "CARDINALITY",
 )
-QUALIFIERS = VALUE_QUALIFIERS + ("EXCLUDED",)
-UNSUPPORTED_QUALIFIERS = (
-    "INTENSITYMATCH",
-    "INTENSITYMATCHREFERENCE",
-    "INTENSITYMATCHPERCENT",
-    "MASSDEFECT",
-)
+QUALIFIERS = VALUE_QUALIFIERS + ("EXCLUDED", "INTENSITYMATCHREFERENCE")
+UNSUPPORTED_QUALIFIERS = ("MASSDEFECT",)
+DEFAULT_INTENSITY_MATCH_PERCENT = 10.0
 FUNCTIONS = ("FORMULA", "AMINOACIDDELTA", "RANGE", "MASSDEFECT")
 
 # Conditions that can be visualized in a spectrum, and the cap of hits per spectrum
@@ -144,9 +142,18 @@ QUALIFIERS  (appended with ":" to a condition)
                            (fails if no peak is found at m)
   For MS2DELTA the intensity qualifiers apply to both peaks.
 
+INTENSITY RATIOS IN A CHAIN  (only in seed queries MS2PROD=X AND MS2PROD=X-c ...)
+  MS2PROD=X:INTENSITYMATCH=Y:INTENSITYMATCHREFERENCE
+                           this peak is the reference; Y is its intensity
+  MS2PROD=X+1.997954:INTENSITYMATCH=Y*0.3:INTENSITYMATCHPERCENT=20
+                           intensity of the peak is 0.3 * Y, +/- 20 %
+  Exactly one condition of the chain is the reference (INTENSITYMATCHREFERENCE).
+  INTENSITYMATCHPERCENT defaults to 10. The expression must be linear in Y.
+  INTENSITYPERCENT and the other intensity qualifiers can be combined with it.
+
 NOT SUPPORTED
   MS1 conditions, RT/scan/charge/polarity/mobility conditions, FILTER clauses,
-  INTENSITYMATCH qualifiers.
+  INTENSITYMATCH outside of seed queries.
 
 The filter is evaluated when "Apply" is pressed; press it again after the
 peaks of the spectra have been edited.
@@ -448,6 +455,11 @@ class Condition(Node):
         self.min_prec_percent: Optional[float] = None
         self.min_ref_percent: Optional[float] = None
         self.ref_mz: Optional[ValueExpr] = None
+        # Intensity relation to the reference peak of a seed query; the expression
+        # is evaluated for Y, the intensity of the reference peak
+        self.intensity_match: Optional[ValueExpr] = None
+        self.intensity_match_percent: Optional[float] = None
+        self.intensity_match_reference = False
 
     @property
     def uses_x(self) -> bool:
@@ -455,9 +467,37 @@ class Condition(Node):
         return any(v.uses_x for v in self.values or [])
 
     @property
+    def has_intensity_match(self) -> bool:
+        """True if the condition takes part in an INTENSITYMATCH relation."""
+        return (
+            self.intensity_match is not None
+            or self.intensity_match_percent is not None
+            or self.intensity_match_reference
+        )
+
+    def matches_intensity(self, intensity: float, reference: float) -> bool:
+        """Check the intensity relation to the reference peak.
+
+        Args:
+            intensity (float): Intensity of the peak of this condition.
+            reference (float): Intensity of the reference peak (Y).
+
+        Returns:
+            bool: True if there is no INTENSITYMATCH or the intensity is within
+            INTENSITYMATCHPERCENT of the expected intensity.
+        """
+        if self.intensity_match is None:
+            return True
+        expected = self.intensity_match(reference)
+        percent = self.intensity_match_percent
+        if percent is None:
+            percent = DEFAULT_INTENSITY_MATCH_PERCENT
+        return abs(intensity - expected) <= percent / 100.0 * abs(expected)
+
+    @property
     def has_intensity_qualifier(self) -> bool:
         """True if any intensity qualifier is set."""
-        return any(
+        return self.has_intensity_match or any(
             q is not None
             for q in (
                 self.min_value,
@@ -622,6 +662,7 @@ class _Parser:
         self.text = text
         self.tokens = tokenize(text)
         self.index = 0
+        self._y_variable = False  # True while parsing the expression of INTENSITYMATCH
 
     # token helpers
     def peek(self, offset: int = 0) -> Optional[Token]:
@@ -762,7 +803,23 @@ class _Parser:
         if name == "EXCLUDED":
             condition.excluded = True
             return
+        if name == "INTENSITYMATCHREFERENCE":
+            condition.intensity_match_reference = True
+            return
         self.expect_op("=")
+        if name == "INTENSITYMATCH":
+            self._y_variable = True
+            try:
+                expression = self._parse_single_value()
+            finally:
+                self._y_variable = False
+            if not expression.uses_x:
+                raise MassQLError(
+                    "INTENSITYMATCH must use the variable Y, e.g. Y*0.5",
+                    expression.start,
+                )
+            condition.intensity_match = expression
+            return
         if name == "CARDINALITY":
             func = self.expect_ident("range(min=..., max=...)")
             if func.upper != "RANGE":
@@ -791,9 +848,16 @@ class _Parser:
             condition.min_prec_percent = value
         elif name == "INTENSITYREFPERCENT":
             condition.min_ref_percent = value
+        elif name == "INTENSITYMATCHPERCENT":
+            condition.intensity_match_percent = value
 
     def _validate_condition(self, condition: Condition):
         position = condition.start
+        if (
+            condition.intensity_match_percent is not None
+            and condition.intensity_match is None
+        ):
+            raise MassQLError("INTENSITYMATCHPERCENT requires INTENSITYMATCH", position)
         if (condition.ref_mz is None) != (condition.min_ref_percent is None):
             raise MassQLError(
                 "INTENSITYREFMZ and INTENSITYREFPERCENT must be used together", position
@@ -906,7 +970,7 @@ class _Parser:
             return _ValueList(items, token.start)
         if token.kind == "ident":
             name = token.upper
-            if name == "X":
+            if name == ("Y" if self._y_variable else "X"):
                 return ValueExpr(lambda x: x, True, token.start)
             if name in ("FORMULA", "AMINOACIDDELTA"):
                 self.expect_op("(")
@@ -1102,6 +1166,15 @@ class MassQLQuery:
             v.slope != 0 for c in self._x_conditions for v in c.values or []
         ):
             raise MassQLError("X must be used in a peak condition, e.g. MS2PROD=X", 0)
+        if any(c.has_intensity_match for c in conditions):
+            try:
+                self.annotation_conditions()
+            except MassQLError as error:
+                raise MassQLError(
+                    f"INTENSITYMATCH is only supported in seed queries "
+                    f"(MS2PROD=X AND MS2PROD=X-c ...): {error}",
+                    error.position,
+                ) from error
 
     @staticmethod
     def _uses_x_elsewhere(node: Node) -> bool:
@@ -1146,6 +1219,12 @@ class MassQLQuery:
             bool: True if the spectrum matches.
         """
         data = SpectrumData.from_spectrum(spectrum)
+        if any(c.has_intensity_match for c in self.root.conditions()):
+            return bool(
+                find_seed_hits(
+                    self.annotation_conditions(), spectrum, default_tolerance
+                )
+            )
         if not self.uses_x:
             return self.root.evaluate(data, None, default_tolerance)
         return any(
@@ -1183,6 +1262,11 @@ class MassQLQuery:
             )
         if root.excluded:
             raise MassQLError("Excluded conditions cannot be visualized", root.start)
+        if root.has_intensity_match:
+            raise MassQLError(
+                "INTENSITYMATCH needs a seed query with a reference condition",
+                root.start,
+            )
         return root
 
     def annotation_conditions(self) -> List[Condition]:
@@ -1249,6 +1333,14 @@ class MassQLQuery:
                 "One condition must be the seed MS2PROD=X", conditions[0].start
             )
         seed = seeds[0]
+        references = [c for c in conditions if c.intensity_match_reference]
+        if any(c.intensity_match is not None for c in conditions) and (
+            len(references) != 1
+        ):
+            raise MassQLError(
+                "Exactly one condition must be marked INTENSITYMATCHREFERENCE",
+                conditions[0].start,
+            )
         return [seed] + [c for c in conditions if c is not seed]
 
 
@@ -1290,31 +1382,96 @@ def find_seed_hits(
     data = SpectrumData(ions[order, 0], ions[order, 1], get_precursor_mz(spectrum))
     seed, products = conditions[0], conditions[1:]
     masks = [c.peak_mask(data, None, default_tolerance) for c in products]
+    reference = next(
+        (i for i, c in enumerate(conditions) if c.intensity_match_reference), None
+    )
     hits: List[SeedHit] = []
+
+    def candidates(index: int, seed_mz: float, exclude: Tuple[int, ...]) -> List[int]:
+        """Sorted rows of the product ``index`` closest to its expected m/z first."""
+        condition = products[index]
+        target = condition.values[0](seed_mz)
+        window = condition._tol(default_tolerance).window(target)
+        rows = [
+            row
+            for row in range(
+                *data.peaks_in_window(target, window).indices(len(masks[index]))
+            )
+            if masks[index][row] and row not in exclude
+        ]
+        return sorted(rows, key=lambda row: abs(data.mz[row] - target))
 
     for seed_row in np.flatnonzero(seed.peak_mask(data, None, default_tolerance)):
         seed_mz = float(data.mz[seed_row])
-        found = []
-        for condition, mask in zip(products, masks):
-            target = condition.values[0](seed_mz)
-            window = condition._tol(default_tolerance).window(target)
+        # Peaks of the reference condition to try; the others are matched to it
+        if reference in (None, 0):
+            reference_rows = [int(seed_row)]
+        else:
+            reference_rows = candidates(reference - 1, seed_mz, (int(seed_row),))
+        for reference_row in reference_rows:
+            if reference not in (None, 0) and not seed.matches_intensity(
+                float(data.intensity[seed_row]), float(data.intensity[reference_row])
+            ):
+                continue
+            found = _match_products(
+                products,
+                reference,
+                reference_row,
+                data.intensity,
+                lambda i, exclude: candidates(i, seed_mz, exclude),
+                int(seed_row),
+            )
+            if found is not None:
+                hits.append(
+                    SeedHit(int(order[seed_row]), tuple(int(order[r]) for r in found))
+                )
+                break
+        if len(hits) >= MAX_ANNOTATION_HITS:
+            break
+    return hits
+
+
+def _match_products(
+    products: List[Condition],
+    reference: Optional[int],
+    reference_row: int,
+    intensity: np.ndarray,
+    candidates: Callable[[int, Tuple[int, ...]], List[int]],
+    seed_row: int,
+) -> Optional[List[int]]:
+    """Pick the peak of every product, honoring the intensity relation to the reference.
+
+    Args:
+        products (List[Condition]): Product conditions (without the seed).
+        reference (Optional[int]): Index of the reference condition in the full list
+            of conditions (0 is the seed), or None if there is no reference.
+        reference_row (int): Row of the reference peak; the seed row if it is the
+            reference.
+        intensity (np.ndarray): Intensities of the sorted peaks.
+        candidates (Callable): Returns the rows of a product ordered by closeness to
+            its expected m/z, excluding the given rows.
+        seed_row (int): Row of the seed peak.
+
+    Returns:
+        Optional[List[int]]: One row per product, or None if a product is missing.
+    """
+    found = []
+    for index, condition in enumerate(products):
+        if reference is not None and index == reference - 1:
+            found.append(reference_row)
+            continue
+        rows = candidates(index, (seed_row, reference_row))
+        if reference is not None:
+            ref_intensity = float(intensity[reference_row])
             rows = [
                 row
-                for row in range(
-                    *data.peaks_in_window(target, window).indices(len(mask))
-                )
-                if mask[row] and row != seed_row
+                for row in rows
+                if condition.matches_intensity(float(intensity[row]), ref_intensity)
             ]
-            if not rows:
-                break
-            found.append(min(rows, key=lambda row: abs(data.mz[row] - target)))
-        else:
-            hits.append(
-                SeedHit(int(order[seed_row]), tuple(int(order[r]) for r in found))
-            )
-            if len(hits) >= MAX_ANNOTATION_HITS:
-                break
-    return hits
+        if not rows:
+            return None
+        found.append(rows[0])
+    return found
 
 
 @dataclass(frozen=True)
@@ -1422,7 +1579,7 @@ def highlight_spans(text: str) -> List[Tuple[str, int, int]]:
                 category = "keyword"
             elif word in DATA_TYPES:
                 category = "datatype"
-            elif word == "X":
+            elif word in ("X", "Y"):
                 category = "variable"
             elif word in CONDITIONS or word in UNSUPPORTED_CONDITIONS:
                 category = "condition"

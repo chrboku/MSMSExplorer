@@ -716,6 +716,14 @@ class OptionsDialog:
             color_frame, text="Enabled", variable=self.annotation_enabled_var
         )
         self.annotation_enabled_check.pack(side="left", padx=(16, 0))
+        self.annotation_tree_var = tk.BooleanVar(value=False)
+        self.annotation_tree_var.trace_add("write", self._on_annotation_tree_change)
+        self.annotation_tree_check = ttk.Checkbutton(
+            color_frame,
+            text="Show presence in spectra tree",
+            variable=self.annotation_tree_var,
+        )
+        self.annotation_tree_check.pack(side="left", padx=(16, 0))
 
         ttk.Label(detail_frame, text="MassQL query:").pack(anchor="w")
         text_frame = ttk.Frame(detail_frame)
@@ -769,6 +777,7 @@ class OptionsDialog:
         self.annotation_name_entry.configure(state=state)
         self.annotation_color_button.configure(state=state)
         self.annotation_enabled_check.configure(state=state)
+        self.annotation_tree_check.configure(state=state)
         self.annotation_query_text.configure(state=state)
 
     def _show_annotation_status(self, query: str) -> None:
@@ -799,6 +808,7 @@ class OptionsDialog:
             entry = self._annotations[self._active_annotation_index]
             self.annotation_name_var.set(entry["name"])
             self.annotation_enabled_var.set(entry.get("enabled", True))
+            self.annotation_tree_var.set(entry.get("show_in_tree", False))
             self.annotation_color_swatch.configure(bg=entry["color"])
             self.annotation_query_text.insert("1.0", entry["query"])
             self._update_annotation_detail_state(True)
@@ -821,6 +831,13 @@ class OptionsDialog:
             self.annotation_enabled_var.get()
         )
         self._refresh_annotation_listbox()
+
+    def _on_annotation_tree_change(self, *_: Any) -> None:
+        if self._loading_annotation or self._active_annotation_index is None:
+            return
+        self._annotations[self._active_annotation_index]["show_in_tree"] = bool(
+            self.annotation_tree_var.get()
+        )
 
     def _on_annotation_query(self) -> None:
         if self._active_annotation_index is None:
@@ -861,6 +878,7 @@ class OptionsDialog:
                     count % len(MASSQL_ANNOTATION_COLORS)
                 ],
                 "enabled": True,
+                "show_in_tree": False,
             }
         )
         self._active_annotation_index = count
@@ -911,6 +929,7 @@ class OptionsDialog:
                     "query": entry["query"].strip(),
                     "color": entry["color"],
                     "enabled": bool(entry.get("enabled", True)),
+                    "show_in_tree": bool(entry.get("show_in_tree", False)),
                 }
             )
         return cleaned

@@ -114,6 +114,7 @@ def _normalise_massql_annotations(raw_annotations: Any) -> List[Dict[str, Any]]:
                 "query": str(annotation.get("query", "")),
                 "color": color.lower(),
                 "enabled": bool(annotation.get("enabled", True)),
+                "show_in_tree": bool(annotation.get("show_in_tree", False)),
             }
         )
 

@@ -38,12 +38,25 @@ from .massql import (
 from .massql_help import show_massql_help
 from .massql_annotations import (
     annotation_for_fragment,
+    annotation_presence,
     compile_annotations,
     draw_annotations,
     draw_arrows,
     draw_fragment_mz_labels,
     tolerance_from_config,
 )
+
+# Presence markers of MassQL annotations in the spectra tree (pixels)
+PRESENCE_SLOT = 11  # Height of the marker and width reserved per annotation
+PRESENCE_MIN_DOT = 3  # Dot diameter at a relative intensity of 0
+PRESENCE_MAX_DOT = 9  # Dot diameter at the base peak
+PRESENCE_DOT_STEPS = 6  # Number of dot sizes, which limits the number of images
+
+# Spectra tree: indent per level relative to the theme default, and the grey of the
+# first (darkest) and last (brightest) level
+TREE_INDENT_FACTOR = 0.3
+LEVEL_GREY_DARKEST = 0xF0
+LEVEL_GREY_BRIGHTEST = 0xFF
 
 # Natural sorting for spectrum names
 try:
@@ -226,6 +239,11 @@ class SpectrumTreeView(ttk.Frame):
         # Currently open grouping/filter popup and the widget that opened it
         self._active_popup: Optional[tk.Toplevel] = None
         self._popup_anchor: Optional[tk.Misc] = None
+        # Annotations marked next to the spectra; images must stay referenced
+        self._presence_annotations: List[Any] = []
+        self._presence_tolerance = tolerance_from_config(None)
+        self._presence_cache: Dict[int, List[Tuple[Any, float]]] = {}
+        self._presence_images: Dict[Any, Any] = {}
         # Popup widgets that must be refreshed when the grouping tags change
         self._popup_tags_frame: Optional[ttk.Frame] = None
         self._popup_entry_var: Optional[tk.StringVar] = None
@@ -240,6 +258,101 @@ class SpectrumTreeView(ttk.Frame):
 
         # Clicking anywhere in the main window closes an open popup
         self.winfo_toplevel().bind("<Button-1>", self._on_root_click, add="+")
+
+    # ------------------------------------------------------------------
+    # Presence markers of MassQL annotations
+    # ------------------------------------------------------------------
+    def set_massql_annotations(
+        self,
+        raw_annotations: List[Dict[str, Any]],
+        raw_tolerance: Optional[Dict[str, Any]],
+    ) -> None:
+        """Set the annotations whose presence is marked next to the spectra.
+
+        Args:
+            raw_annotations: Annotation entries as stored in the configuration.
+            raw_tolerance: Default tolerance (value and unit) of the annotations.
+        """
+        self._presence_annotations = [
+            annotation
+            for annotation in compile_annotations(raw_annotations)
+            if annotation.show_in_tree
+        ]
+        self._presence_tolerance = tolerance_from_config(raw_tolerance)
+        self._presence_cache = {}
+        self._refresh_presence_markers()
+
+    def _presence_image(self, present: List[Tuple[Any, float]]):
+        """Return the marker image: one dot per present annotation, side by side.
+
+        The dot diameter grows with the relative intensity. All images have the same
+        width so that the spectrum names stay aligned.
+        """
+        from PIL import Image, ImageDraw, ImageTk
+
+        key = tuple((a.color, round(rel * PRESENCE_DOT_STEPS)) for a, rel in present)
+        image = self._presence_images.get(key)
+        if image is not None:
+            return image
+
+        scale = 4  # Draw enlarged and shrink for smooth edges
+        width = len(self._presence_annotations) * PRESENCE_SLOT
+        canvas = Image.new("RGBA", (width * scale, PRESENCE_SLOT * scale), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(canvas)
+        for position, (annotation, relative) in enumerate(present):
+            diameter = (
+                PRESENCE_MIN_DOT
+                + (PRESENCE_MAX_DOT - PRESENCE_MIN_DOT)
+                * round(relative * PRESENCE_DOT_STEPS)
+                / PRESENCE_DOT_STEPS
+            )
+            centre_x = (position + 0.5) * PRESENCE_SLOT * scale
+            centre_y = PRESENCE_SLOT * scale / 2
+            radius = diameter * scale / 2
+            draw.ellipse(
+                (
+                    centre_x - radius,
+                    centre_y - radius,
+                    centre_x + radius,
+                    centre_y + radius,
+                ),
+                fill=annotation.color,
+            )
+        image = ImageTk.PhotoImage(
+            canvas.resize((width, PRESENCE_SLOT), Image.Resampling.LANCZOS)
+        )
+        self._presence_images[key] = image
+        return image
+
+    def _refresh_presence_markers(self) -> None:
+        """Set the marker image of every spectrum item of the tree."""
+        self._presence_images = {}  # Also releases images that are no longer used
+        annotations = self._presence_annotations
+        spectra = (
+            {str(s.spectrum_id): s for s in self.parser.spectra}
+            if self.parser and annotations
+            else {}
+        )
+
+        pending = list(self.tree.get_children())
+        while pending:
+            item = pending.pop()
+            pending.extend(self.tree.get_children(item))
+            tags = self.tree.item(item, "tags")
+            if not tags or tags[0] != "spectrum":
+                continue
+            spectrum = spectra.get(str(tags[1]))
+            if spectrum is None:
+                self.tree.item(item, image="")
+                continue
+            cache_key = id(spectrum)
+            present = self._presence_cache.get(cache_key)
+            if present is None:
+                present = annotation_presence(
+                    spectrum, annotations, self._presence_tolerance
+                )
+                self._presence_cache[cache_key] = present
+            self.tree.item(item, image=self._presence_image(present))
 
     def _create_widgets(self):
         """Create the tree view widgets."""
@@ -284,7 +397,15 @@ class SpectrumTreeView(ttk.Frame):
         tree_container = ttk.Frame(tree_frame)
         tree_container.pack(fill="both", expand=True)
 
-        self.tree = ttk.Treeview(tree_container, selectmode="extended")
+        # Own style so that only this tree gets the reduced indent
+        style = ttk.Style(self)
+        default_indent = int(style.lookup("Treeview", "indent") or 20)
+        style.configure(
+            "Spectra.Treeview", indent=round(default_indent * TREE_INDENT_FACTOR)
+        )
+        self.tree = ttk.Treeview(
+            tree_container, selectmode="extended", style="Spectra.Treeview"
+        )
         tree_scrollbar = ttk.Scrollbar(
             tree_container, orient="vertical", command=self.tree.yview
         )
@@ -299,7 +420,7 @@ class SpectrumTreeView(ttk.Frame):
     def load_data(self, parser: MGFParser):
         """Load spectra data into the tree view."""
         self.parser = parser
-        # Reset filter when loading new data
+        self._presence_cache = {}
         self.clear_filter()
         self._populate_tree()
 
@@ -1406,6 +1527,18 @@ class SpectrumTreeView(ttk.Frame):
         self.selected_grouping_tags = [tag.strip() for tag in tags if tag.strip()]
         self._on_grouping_changed()
 
+    def _configure_level_colors(self, levels: int) -> None:
+        """Give each tree level a faint grey background, the first level the darkest."""
+        for level in range(levels):
+            fraction = level / (levels - 1) if levels > 1 else 1.0
+            grey = round(
+                LEVEL_GREY_DARKEST
+                + (LEVEL_GREY_BRIGHTEST - LEVEL_GREY_DARKEST) * fraction
+            )
+            self.tree.tag_configure(
+                f"level{level}", background=f"#{grey:02x}{grey:02x}{grey:02x}"
+            )
+
     def _populate_tree(self):
         """Populate the tree view with spectra using hierarchical grouping."""
         # Clear existing items
@@ -1417,6 +1550,7 @@ class SpectrumTreeView(ttk.Frame):
 
         # Configure tree display
         self.tree["show"] = "tree"
+        self._configure_level_colors(len(self.selected_grouping_tags) + 1)
 
         if not self.selected_grouping_tags:
             # No grouping - show flat list
@@ -1424,6 +1558,7 @@ class SpectrumTreeView(ttk.Frame):
         else:
             # Hierarchical grouping
             self._populate_hierarchical_tree()
+        self._refresh_presence_markers()
 
     def _populate_flat_list(self):
         """Populate tree with flat list of spectra."""
@@ -1434,7 +1569,10 @@ class SpectrumTreeView(ttk.Frame):
 
             display_name = self._get_spectrum_display_name(spectrum)
             item_id = self.tree.insert(
-                "", "end", text=display_name, tags=("spectrum", spectrum.spectrum_id)
+                "",
+                "end",
+                text=display_name,
+                tags=("spectrum", spectrum.spectrum_id, "level0"),
             )
 
     def _populate_hierarchical_tree(self):
@@ -1486,7 +1624,10 @@ class SpectrumTreeView(ttk.Frame):
             if key == "_ungrouped_":
                 display_text = "Ungrouped"
             group_id = self.tree.insert(
-                parent_id, "end", text=display_text, tags=("group", level)
+                parent_id,
+                "end",
+                text=display_text,
+                tags=("group", level, f"level{level}"),
             )
 
             # Add spectra in this group
@@ -1496,7 +1637,7 @@ class SpectrumTreeView(ttk.Frame):
                     group_id,
                     "end",
                     text=display_name,
-                    tags=("spectrum", spectrum.spectrum_id),
+                    tags=("spectrum", spectrum.spectrum_id, f"level{level + 1}"),
                 )
 
             # Recursively add children
@@ -5259,6 +5400,7 @@ class CosineSimilarityVisualization(ttk.Frame):
 
         # Performance limits
         self.MAX_SPECTRA_AUTO = 20  # Auto-calculate up to this many spectra (reduced)
+        self.MAX_VALUE_LABELS = 30  # Largest matrix that gets values in its cells
         self.MAX_SPECTRA_MANUAL = (
             100  # Allow manual calculation up to this many (reduced)
         )
@@ -5318,11 +5460,14 @@ class CosineSimilarityVisualization(ttk.Frame):
         content_frame.pack(fill="both", expand=True, padx=5, pady=5)
 
         # Matplotlib figure for heatmap
-        self.figure = Figure(figsize=(6, 4), dpi=100)
+        self.figure = Figure(figsize=(6, 4), dpi=100, layout="constrained")
+        self.figure.get_layout_engine().set(w_pad=0.03, h_pad=0.03)
         self.canvas = FigureCanvasTkAgg(self.figure, content_frame)
         self.canvas.get_tk_widget().pack(fill="both", expand=True, pady=(0, 5))
-
-        # Statistics frame
+        self._matrix_axes = None
+        self._matrix_texts: List[Any] = []
+        self._matrix_font_size = None
+        self.canvas.mpl_connect("draw_event", self._fit_matrix_fonts)
         stats_frame = ttk.LabelFrame(
             content_frame, text="Similarity Statistics", padding=5
         )
@@ -5633,48 +5778,74 @@ class CosineSimilarityVisualization(ttk.Frame):
         if self.similarity_matrix is None or self.similarity_matrix.size == 0:
             return
 
-        # Create heatmap
+        # Create heatmap; the constrained layout fills the available space
         self.figure.clear()
         ax = self.figure.add_subplot(111)
         im = ax.imshow(
-            self.similarity_matrix, cmap="viridis", vmin=0, vmax=1, aspect="equal"
+            self.similarity_matrix, cmap="viridis", vmin=0, vmax=1, aspect="auto"
         )
 
-        # Add colorbar
-        cbar = self.figure.colorbar(im, ax=ax, shrink=0.8)
-        cbar.set_label("Cosine Similarity", rotation=270, labelpad=15)
+        # Add a slim colorbar
+        cbar = self.figure.colorbar(im, ax=ax, fraction=0.04, pad=0.02, aspect=60)
+        cbar.set_label("Cosine Similarity", fontsize=8)
+        cbar.ax.tick_params(labelsize=8)
 
-        # Set labels
+        # Set labels; their size follows the cell size (see _fit_matrix_fonts)
         spectrum_labels = [f"S{sid}" for sid in self.selected_spectrum_ids]
         ax.set_xticks(range(len(spectrum_labels)))
         ax.set_yticks(range(len(spectrum_labels)))
-        ax.set_xticklabels(spectrum_labels, rotation=45, ha="right")
+        ax.set_xticklabels(spectrum_labels, rotation=90)
         ax.set_yticklabels(spectrum_labels)
 
-        # Add text annotations for values (only for smaller matrices)
+        # Values in the cells (hidden automatically if the cells become too small)
         n = self.similarity_matrix.shape[0]
-        if n <= 20:  # Only show values for matrices up to 20x20
+        self._matrix_texts = []
+        if n <= self.MAX_VALUE_LABELS:
             for i in range(n):
                 for j in range(n):
-                    text = ax.text(
-                        j,
-                        i,
-                        f"{self.similarity_matrix[i, j]:.3f}",
-                        ha="center",
-                        va="center",
-                        color="white",
-                        fontsize=8,
+                    self._matrix_texts.append(
+                        ax.text(
+                            j,
+                            i,
+                            f"{self.similarity_matrix[i, j]:.3f}",
+                            ha="center",
+                            va="center",
+                            color="white",
+                        )
                     )
 
-        tolerance = self.tolerance_var.get()
-        ax.set_title(f"Similarity Matrix (tolerance: {tolerance:.2f})")
-
-        # Adjust layout
-        self.figure.tight_layout()
+        self._matrix_axes = ax
+        self._matrix_font_size = None
         self.canvas.draw()
 
         # Calculate and display statistics
         self._display_statistics()
+
+    def _fit_matrix_fonts(self, _event=None):
+        """Scale tick labels and cell values to the current cell size.
+
+        Called after every draw; draws again only if the font size changed.
+        """
+        ax = self._matrix_axes
+        if ax is None or ax not in self.figure.axes or self.similarity_matrix is None:
+            return
+        n = self.similarity_matrix.shape[0]
+        box = ax.get_window_extent()
+        cell_width = box.width / max(n, 1)
+        cell_px = min(cell_width, box.height / max(n, 1))
+        to_points = 72 / self.figure.dpi
+        tick_size = round(min(10, max(4, cell_px * 0.5 * to_points)), 1)
+        value_size = round(cell_width * 0.3 * to_points, 1)  # "0.123" must fit
+        size = (tick_size, value_size)
+        if size == self._matrix_font_size:
+            return
+        self._matrix_font_size = size
+        ax.tick_params(labelsize=tick_size)
+        show_values = value_size >= 4
+        for text in self._matrix_texts:
+            text.set_fontsize(min(value_size, 10))
+            text.set_visible(show_values)
+        self.canvas.draw_idle()
 
     def _display_statistics(self):
         """Display similarity statistics."""

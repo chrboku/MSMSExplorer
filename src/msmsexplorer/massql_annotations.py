@@ -35,11 +35,14 @@ class CompiledAnnotation:
         conditions (Tuple[Condition, ...]): The single condition of the query, or for
             a seed query (``MS2PROD=X AND MS2PROD=X-c ...``) the seed condition
             followed by the product conditions.
+        show_in_tree (bool): Whether the presence in a spectrum is marked in the
+            spectra tree.
     """
 
     name: str
     color: str
     conditions: Tuple[Condition, ...]
+    show_in_tree: bool = False
 
     @property
     def condition(self) -> Condition:
@@ -136,7 +139,10 @@ def compile_annotations(
         name = str(entry.get("name", "")).strip() or "MassQL"
         compiled.append(
             CompiledAnnotation(
-                name, str(entry.get("color", "#e6194b")), tuple(conditions)
+                name,
+                str(entry.get("color", "#e6194b")),
+                tuple(conditions),
+                bool(entry.get("show_in_tree", False)),
             )
         )
     return compiled
@@ -183,6 +189,50 @@ def annotation_for_fragment(
         if abs(mz - target) <= applied.window(target):
             return annotation
     return None
+
+
+def annotation_presence(
+    spectrum: Any, annotations: List[CompiledAnnotation], tolerance: Tolerance
+) -> List[Tuple[CompiledAnnotation, float]]:
+    """Find the annotations present in a spectrum and how strong their start is.
+
+    The strength is the relative intensity (0-1, to the base peak) of the fragment
+    starting a chain or a difference (the heavier fragment), or of the fragment
+    itself for MS2PROD and MS2NL; the strongest hit counts.
+
+    Args:
+        spectrum (Spectrum): Spectrum with ``ions`` and ``metadata``.
+        annotations (List[CompiledAnnotation]): Annotations to look for.
+        tolerance (Tolerance): Tolerance for annotations without their own.
+
+    Returns:
+        List[Tuple[CompiledAnnotation, float]]: The present annotations in their
+        original order with their relative intensity.
+    """
+    ions = np.asarray(spectrum.ions, dtype=float)
+    if not annotations or ions.ndim != 2 or ions.shape[0] == 0:
+        return []
+    base = float(ions[:, 1].max())
+    if base <= 0:
+        base = 1.0
+
+    present = []
+    for annotation in annotations:
+        if annotation.is_seed:
+            starts = [
+                hit.seed_index
+                for hit in find_seed_hits(annotation.conditions, spectrum, tolerance)
+            ]
+        else:
+            starts = []
+            for hit in find_annotation_hits(annotation.condition, spectrum, tolerance):
+                if hit.kind == "MS2DELTA":
+                    starts.append(max(hit.peak_indices, key=lambda i: ions[i, 0]))
+                else:
+                    starts.append(hit.peak_indices[0])
+        if starts:
+            present.append((annotation, max(float(ions[i, 1]) for i in starts) / base))
+    return present
 
 
 def draw_annotations(
