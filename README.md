@@ -96,6 +96,8 @@ uv run msmsexplorer
   - Natural sorting of spectrum names on x-axis
   - Color-coded fragment lines connecting spectra
 - **Popup Windows**: Create separate analysis windows with full functionality (via the settings popup)
+- **Pan, Zoom, and Reset**: Press and hold the CTRL key and  the mouse button at the same time. Then move the mouse to pan (left) and zoom (right) as described above. To reset the view, hold the CTRL key and double-click onto the plot.
+- **Visualization of pattern**: Highlights user-defined recurring fragment patterns defined in the properties. 
 
 ### SIRIUS Annotation
 The **SIRIUS** menu runs SIRIUS 6.5.4 on the selected or all spectra (*Annotate spectra with SIRIUS...*):
